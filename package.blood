@@ -1,0 +1,12 @@
+/// Pure Blood Adobe SWF (v1-v19) binary container, MSB-first bitstream
+/// primitives, pure-Blood RFC 1950/1951 Zlib/DEFLATE + Adler-32 codec,
+/// zero-allocation tag stream & shape/display-list readers, and canonical
+/// FWS/CWS SWF writer.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// compatible with native LLVM, BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "swf_flash"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

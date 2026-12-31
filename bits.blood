@@ -1,0 +1,768 @@
+/// SWF MSB-first bitstream reader & writer (`BitReader`, `BitWriter`) and core
+/// SWF bit-packed primitives (`Fixed8`, `Fixed16`, `Color`, `Point`, `Rectangle`,
+/// `Matrix`, `ColorTransform`) per Adobe SWF File Format Specification v19.
+///
+/// Every reader type and compound geometry value is `@derive(Copy, Eq, Show)` so
+/// uncompressed (`FWS`) parsing operates with 0 heap allocations.
+namespace swf_flash
+
+// ---------------------------------------------------------------------------
+// Fixed-Point & Color Primitives
+// ---------------------------------------------------------------------------
+
+/// Signed 8.8 fixed-point number (wire format: `i16` LE, 256 = 1.0).
+@derive(Copy, Eq, Show)
+pub struct Fixed8 {
+    pub raw: i16
+}
+
+/// `0.0` in 8.8 fixed-point.
+@inline(always)
+pub fn Fixed8.zero() -> Fixed8 {
+    Fixed8 { raw: 0i16 }
+}
+
+/// `1.0` (`256`) in 8.8 fixed-point.
+@inline(always)
+pub fn Fixed8.one() -> Fixed8 {
+    Fixed8 { raw: 256i16 }
+}
+
+/// Construct `Fixed8` from raw signed 16-bit representation.
+@inline(always)
+pub fn Fixed8.from_bits(raw: i16) -> Fixed8 {
+    Fixed8 { raw }
+}
+
+/// Construct `Fixed8` from an integer `v` (`v << 8`).
+@inline(always)
+@overflow(wrap)
+pub fn Fixed8.from_int(v: i16) -> Fixed8 {
+    Fixed8 { raw: v << 8i16 }
+}
+
+/// Construct `Fixed8` from `f64` (truncating toward zero, matching Flash/Ruffle).
+@inline(always)
+pub fn Fixed8.from_f64(v: f64) -> Fixed8 {
+    let scaled: f64 = v * 256.0
+    if scaled >= 32767.0 {
+        return Fixed8 { raw: 32767i16 }
+    }
+    if scaled <= -32768.0 {
+        return Fixed8 { raw: -32768i16 }
+    }
+    Fixed8 { raw: scaled.to_i32().to_i16() }
+}
+
+/// Convert `Fixed8` to `f64` losslessly.
+@inline(always)
+pub fn Fixed8.to_f64(f: Fixed8) -> f64 {
+    f.raw.to_f64() / 256.0
+}
+
+/// True if `f == 1.0` (`raw == 256`).
+@inline(always)
+pub fn Fixed8.is_one(f: Fixed8) -> bool {
+    f.raw == 256i16
+}
+
+/// Signed 16.16 fixed-point number (wire format: `i32` LE or `FB[n]`, 65536 = 1.0).
+@derive(Copy, Eq, Show)
+pub struct Fixed16 {
+    pub raw: i32
+}
+
+/// `0.0` in 16.16 fixed-point.
+@inline(always)
+pub fn Fixed16.zero() -> Fixed16 {
+    Fixed16 { raw: 0i32 }
+}
+
+/// `1.0` (`65536`) in 16.16 fixed-point.
+@inline(always)
+pub fn Fixed16.one() -> Fixed16 {
+    Fixed16 { raw: 65536i32 }
+}
+
+/// Construct `Fixed16` from raw signed 32-bit representation.
+@inline(always)
+pub fn Fixed16.from_bits(raw: i32) -> Fixed16 {
+    Fixed16 { raw }
+}
+
+/// Construct `Fixed16` from an integer `v` (`v << 16`).
+@inline(always)
+@overflow(wrap)
+pub fn Fixed16.from_int(v: i32) -> Fixed16 {
+    Fixed16 { raw: v << 16i32 }
+}
+
+/// Construct `Fixed16` from `f64`.
+@inline(always)
+pub fn Fixed16.from_f64(v: f64) -> Fixed16 {
+    let scaled: f64 = v * 65536.0
+    if scaled >= 2147483647.0 {
+        return Fixed16 { raw: 2147483647i32 }
+    }
+    if scaled <= -2147483648.0 {
+        return Fixed16 { raw: -2147483648i32 }
+    }
+    Fixed16 { raw: scaled.to_i64().to_i32() }
+}
+
+/// Convert `Fixed16` to `f64` losslessly.
+@inline(always)
+pub fn Fixed16.to_f64(f: Fixed16) -> f64 {
+    f.raw.to_f64() / 65536.0
+}
+
+/// 32-bit RGBA color (SWF `RGB` uses `a = 255`; `RGBA` reads `r, g, b, a`; `ARGB` reads `a, r, g, b`).
+@derive(Copy, Eq, Show)
+pub struct Color {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+/// Opaque RGB color (`a = 255`).
+@inline(always)
+pub fn Color.rgb(r: u8, g: u8, b: u8) -> Color {
+    Color { r, g, b, a: 255u8 }
+}
+
+/// RGBA color.
+@inline(always)
+pub fn Color.rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
+    Color { r, g, b, a }
+}
+
+/// Opaque black (`0, 0, 0, 255`).
+@inline(always)
+pub fn Color.black() -> Color {
+    Color { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+}
+
+/// Opaque white (`255, 255, 255, 255`).
+@inline(always)
+pub fn Color.white() -> Color {
+    Color { r: 255u8, g: 255u8, b: 255u8, a: 255u8 }
+}
+
+/// Pack color into `0xAARRGGBB`.
+@inline(always)
+pub fn Color.to_argb_u32(c: Color) -> u32 {
+    (c.a.to_u32() << 24u32) | (c.r.to_u32() << 16u32) | (c.g.to_u32() << 8u32) | c.b.to_u32()
+}
+
+/// 2D point in twips (1 pixel = 20 twips).
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: i32
+    pub y: i32
+}
+
+/// Axis-aligned rectangle in twips (`x_min`, `x_max`, `y_min`, `y_max`).
+@derive(Copy, Eq, Show)
+pub struct Rectangle {
+    pub x_min: i32
+    pub x_max: i32
+    pub y_min: i32
+    pub y_max: i32
+}
+
+/// Zero rectangle `(0, 0, 0, 0)`.
+@inline(always)
+pub fn Rectangle.zero() -> Rectangle {
+    Rectangle { x_min: 0i32, x_max: 0i32, y_min: 0i32, y_max: 0i32 }
+}
+
+/// Rectangle from pixel bounds (multiplies each bound by 20 twips/pixel).
+@inline(always)
+pub fn Rectangle.from_pixels(x_min_px: i32, x_max_px: i32, y_min_px: i32, y_max_px: i32) -> Rectangle {
+    Rectangle {
+        x_min: x_min_px * 20i32,
+        x_max: x_max_px * 20i32,
+        y_min: y_min_px * 20i32,
+        y_max: y_max_px * 20i32,
+    }
+}
+
+/// Width in twips (`x_max - x_min`).
+@inline(always)
+pub fn Rectangle.width(r: Rectangle) -> i32 {
+    r.x_max - r.x_min
+}
+
+/// Height in twips (`y_max - y_min`).
+@inline(always)
+pub fn Rectangle.height(r: Rectangle) -> i32 {
+    r.y_max - r.y_min
+}
+
+/// 2x3 affine transformation matrix (SWF `MATRIX`, 16.16 scale/skew + twips translation).
+@derive(Copy, Eq, Show)
+pub struct Matrix {
+    /// `ScaleX` (`[0, 0]`)
+    pub a: Fixed16
+    /// `RotateSkew0` (`[1, 0]`)
+    pub b: Fixed16
+    /// `RotateSkew1` (`[0, 1]`)
+    pub c: Fixed16
+    /// `ScaleY` (`[1, 1]`)
+    pub d: Fixed16
+    /// `TranslateX` in twips
+    pub tx: i32
+    /// `TranslateY` in twips
+    pub ty: i32
+}
+
+/// Identity matrix (`a = d = 1.0`, `b = c = 0`, `tx = ty = 0`).
+@inline(always)
+pub fn Matrix.identity() -> Matrix {
+    Matrix {
+        a: Fixed16.one(),
+        b: Fixed16.zero(),
+        c: Fixed16.zero(),
+        d: Fixed16.one(),
+        tx: 0i32,
+        ty: 0i32,
+    }
+}
+
+/// Translation-only matrix in twips.
+@inline(always)
+pub fn Matrix.translate(tx: i32, ty: i32) -> Matrix {
+    Matrix {
+        a: Fixed16.one(),
+        b: Fixed16.zero(),
+        c: Fixed16.zero(),
+        d: Fixed16.one(),
+        tx,
+        ty,
+    }
+}
+
+/// Scale-only matrix (`Fixed16`).
+@inline(always)
+pub fn Matrix.scale(sx: Fixed16, sy: Fixed16) -> Matrix {
+    Matrix {
+        a: sx,
+        b: Fixed16.zero(),
+        c: Fixed16.zero(),
+        d: sy,
+        tx: 0i32,
+        ty: 0i32,
+    }
+}
+
+/// SWF `CXFORM` / `CXFORMWITHALPHA` color transform (8.8 multipliers + signed additive offsets).
+@derive(Copy, Eq, Show)
+pub struct ColorTransform {
+    pub r_mult: Fixed8
+    pub g_mult: Fixed8
+    pub b_mult: Fixed8
+    pub a_mult: Fixed8
+    pub r_add: i16
+    pub g_add: i16
+    pub b_add: i16
+    pub a_add: i16
+}
+
+/// Identity color transform (`mult = 1.0`, `add = 0`).
+@inline(always)
+pub fn ColorTransform.identity() -> ColorTransform {
+    ColorTransform {
+        r_mult: Fixed8.one(),
+        g_mult: Fixed8.one(),
+        b_mult: Fixed8.one(),
+        a_mult: Fixed8.one(),
+        r_add: 0i16,
+        g_add: 0i16,
+        b_add: 0i16,
+        a_add: 0i16,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MSB-First Zero-Alloc BitReader
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation MSB-first SWF bitstream reader with 64-bit accumulator refill.
+@derive(Copy, Eq, Show)
+pub struct BitReader {
+    /// Next byte index to read from the backing slice.
+    pub pos: u64
+    /// Exclusive byte end index in the backing slice.
+    pub end: u64
+    /// Bit reservoir (valid unread bits occupy the lowest `bit_count` bits, MSB first).
+    pub bit_buf: u64
+    /// Number of valid unread bits currently buffered in `bit_buf` (`0..=64`).
+    pub bit_count: u32
+}
+
+/// Construct a `BitReader` over `[start, end)`.
+@inline(always)
+pub fn BitReader.new(start: u64, end: u64) -> BitReader {
+    BitReader {
+        pos: start,
+        end,
+        bit_buf: 0u64,
+        bit_count: 0u32,
+    }
+}
+
+/// Construct a `BitReader` over an entire byte slice `[0, data.len())`.
+@inline(always)
+pub fn BitReader.from_slice(data: [u8]) -> BitReader {
+    BitReader.new(0u64, data.len())
+}
+
+/// Ensure at least `need` bits (`<= 32`) are present in `br.bit_buf`.
+@inline(always)
+@overflow(wrap)
+priv fn br_ensure(data: [u8], mut br: BitReader, need: u32) fails { SwfError } {
+    if br.bit_count >= need {
+        return
+    }
+    // Fast 32-bit bulk refill when >= 4 bytes remain and buffer has room.
+    if br.bit_count <= 32u32 && br.end >= br.pos && (br.end - br.pos) >= 4u64 {
+        let p: u64 = br.pos
+        let w: u64 = (data[p].to_u64() << 24u64)
+            | (data[p + 1u64].to_u64() << 16u64)
+            | (data[p + 2u64].to_u64() << 8u64)
+            | data[p + 3u64].to_u64()
+        br.bit_buf = (br.bit_buf << 32u64) | w
+        br.bit_count += 32u32
+        br.pos = p + 4u64
+        if br.bit_count >= need {
+            return
+        }
+    }
+    while br.bit_count < need {
+        if br.pos >= br.end {
+            fail .Truncated { needed: ((need - br.bit_count + 7u32) / 8u32).to_u64(), available: 0u64 }
+        }
+        br.bit_buf = (br.bit_buf << 8u64) | data[br.pos].to_u64()
+        br.pos += 1u64
+        br.bit_count += 8u32
+    }
+}
+
+/// Read a single bit (`UB[1]`) as `bool`.
+@inline(always)
+pub fn read_bool(data: [u8], mut br: BitReader) -> bool fails { SwfError } {
+    br_ensure(data, mut br, 1u32)?
+    br.bit_count -= 1u32
+    ((br.bit_buf >> br.bit_count.to_u64()) & 1u64) != 0u64
+}
+
+/// Read an unsigned `n`-bit integer (`UB[n]`, `0 <= n <= 32`).
+@inline(always)
+pub fn read_ubits(data: [u8], mut br: BitReader, n: u32) -> u32 fails { SwfError } {
+    if n == 0u32 {
+        return 0u32
+    }
+    if n > 32u32 {
+        fail .InvalidBitWidth { bits: n }
+    }
+    br_ensure(data, mut br, n)?
+    br.bit_count -= n
+    let shifted: u64 = br.bit_buf >> br.bit_count.to_u64()
+    if n == 32u32 {
+        return (shifted & 0xFFFF_FFFFu64).to_u32()
+    }
+    let mask: u64 = (1u64 << n.to_u64()) - 1u64
+    (shifted & mask).to_u32()
+}
+
+/// Read a signed `n`-bit two's-complement integer (`SB[n]`, `0 <= n <= 32`), sign-extended to `i32`.
+@inline(always)
+@overflow(wrap)
+pub fn read_sbits(data: [u8], mut br: BitReader, n: u32) -> i32 fails { SwfError } {
+    if n == 0u32 {
+        return 0i32
+    }
+    if n > 32u32 {
+        fail .InvalidBitWidth { bits: n }
+    }
+    let u: u32 = read_ubits(data, mut br, n)?
+    if n == 32u32 {
+        return u.to_i32()
+    }
+    let sign_bit: u32 = 1u32 << (n - 1u32)
+    if (u & sign_bit) != 0u32 {
+        let extend_mask: u32 = 0xFFFF_FFFFu32 << n
+        return (u | extend_mask).to_i32()
+    }
+    u.to_i32()
+}
+
+/// Read a signed `n`-bit 16.16 fixed-point value (`FB[n]`, `0 <= n <= 32`).
+@inline(always)
+pub fn read_fbits(data: [u8], mut br: BitReader, n: u32) -> Fixed16 fails { SwfError } {
+    let raw: i32 = read_sbits(data, mut br, n)?
+    Fixed16 { raw }
+}
+
+/// Read a signed `n`-bit 8.8 fixed-point value (`SB[n]` into `Fixed8`, `0 <= n <= 16`).
+@inline(always)
+@overflow(wrap)
+pub fn read_sbits_fixed8(data: [u8], mut br: BitReader, n: u32) -> Fixed8 fails { SwfError } {
+    if n > 16u32 {
+        fail .InvalidBitWidth { bits: n }
+    }
+    let raw: i32 = read_sbits(data, mut br, n)?
+    Fixed8 { raw: raw.to_i16() }
+}
+
+/// Align `br` to the next byte boundary by discarding any partial trailing bits
+/// in the current byte and returning unread full buffered bytes back to `br.pos`.
+@inline(always)
+pub fn align_byte(mut br: BitReader) {
+    let full_unread_bytes: u64 = (br.bit_count / 8u32).to_u64()
+    br.pos -= full_unread_bytes
+    br.bit_count = 0u32
+    br.bit_buf = 0u64
+}
+
+/// Return the byte-aligned cursor position of `br` (equivalent to `align_byte` without mutating `br`).
+@inline(always)
+pub fn BitReader.aligned_pos(br: BitReader) -> u64 {
+    br.pos - (br.bit_count / 8u32).to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// Compound SWF Primitive Readers (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Read an `RGB` triple (3 bytes, `a = 255`) at `pos` within `end`.
+@inline(always)
+pub fn read_rgb_at(data: [u8], pos: u64, end: u64) -> (Color, u64) fails { SwfError } {
+    ensure_avail(pos, end, 3u64)?
+    (Color { r: data[pos], g: data[pos + 1u64], b: data[pos + 2u64], a: 255u8 }, pos + 3u64)
+}
+
+/// Read an `RGBA` quad (4 bytes) at `pos` within `end`.
+@inline(always)
+pub fn read_rgba_at(data: [u8], pos: u64, end: u64) -> (Color, u64) fails { SwfError } {
+    ensure_avail(pos, end, 4u64)?
+    (Color { r: data[pos], g: data[pos + 1u64], b: data[pos + 2u64], a: data[pos + 3u64] }, pos + 4u64)
+}
+
+/// Read an `ARGB` quad (4 bytes: `a, r, g, b`) at `pos` within `end`.
+@inline(always)
+pub fn read_argb_at(data: [u8], pos: u64, end: u64) -> (Color, u64) fails { SwfError } {
+    ensure_avail(pos, end, 4u64)?
+    (Color { r: data[pos + 1u64], g: data[pos + 2u64], b: data[pos + 3u64], a: data[pos] }, pos + 4u64)
+}
+
+/// Read a bit-packed SWF `RECT` at `pos` within `end`, returning `(Rectangle, next_byte_pos)`.
+pub fn read_rectangle_at(data: [u8], pos: u64, end: u64) -> (Rectangle, u64) fails { SwfError } {
+    let br: BitReader = BitReader.new(pos, end)
+    let nbits: u32 = read_ubits(data, mut br, 5u32)?
+    let x_min: i32 = read_sbits(data, mut br, nbits)?
+    let x_max: i32 = read_sbits(data, mut br, nbits)?
+    let y_min: i32 = read_sbits(data, mut br, nbits)?
+    let y_max: i32 = read_sbits(data, mut br, nbits)?
+    align_byte(mut br)
+    (Rectangle { x_min, x_max, y_min, y_max }, br.pos)
+}
+
+/// Read a bit-packed SWF `MATRIX` at `pos` within `end`, returning `(Matrix, next_byte_pos)`.
+pub fn read_matrix_at(data: [u8], pos: u64, end: u64) -> (Matrix, u64) fails { SwfError } {
+    let br: BitReader = BitReader.new(pos, end)
+    let m: Matrix = Matrix.identity()
+    if read_bool(data, mut br)? {
+        let nbits: u32 = read_ubits(data, mut br, 5u32)?
+        m.a = read_fbits(data, mut br, nbits)?
+        m.d = read_fbits(data, mut br, nbits)?
+    }
+    if read_bool(data, mut br)? {
+        let nbits: u32 = read_ubits(data, mut br, 5u32)?
+        m.b = read_fbits(data, mut br, nbits)?
+        m.c = read_fbits(data, mut br, nbits)?
+    }
+    let tbits: u32 = read_ubits(data, mut br, 5u32)?
+    m.tx = read_sbits(data, mut br, tbits)?
+    m.ty = read_sbits(data, mut br, tbits)?
+    align_byte(mut br)
+    (m, br.pos)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn trunc_i32_to_i16(v: i32) -> i16 {
+    v.to_i16()
+}
+
+/// Read a bit-packed SWF `CXFORM` (`has_alpha = false`) or `CXFORMWITHALPHA` (`has_alpha = true`).
+pub fn read_color_transform_at(
+    data: [u8],
+    pos: u64,
+    end: u64,
+    has_alpha: bool,
+) -> (ColorTransform, u64) fails { SwfError } {
+    let br: BitReader = BitReader.new(pos, end)
+    let has_add: bool = read_bool(data, mut br)?
+    let has_mult: bool = read_bool(data, mut br)?
+    let nbits: u32 = read_ubits(data, mut br, 4u32)?
+    let ct: ColorTransform = ColorTransform.identity()
+    if has_mult {
+        ct.r_mult = read_sbits_fixed8(data, mut br, nbits)?
+        ct.g_mult = read_sbits_fixed8(data, mut br, nbits)?
+        ct.b_mult = read_sbits_fixed8(data, mut br, nbits)?
+        if has_alpha {
+            ct.a_mult = read_sbits_fixed8(data, mut br, nbits)?
+        }
+    }
+    if has_add {
+        ct.r_add = trunc_i32_to_i16(read_sbits(data, mut br, nbits)?)
+        ct.g_add = trunc_i32_to_i16(read_sbits(data, mut br, nbits)?)
+        ct.b_add = trunc_i32_to_i16(read_sbits(data, mut br, nbits)?)
+        if has_alpha {
+            ct.a_add = trunc_i32_to_i16(read_sbits(data, mut br, nbits)?)
+        }
+    }
+    align_byte(mut br)
+    (ct, br.pos)
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Bit-Width Calculators & MSB-First BitWriter
+// ---------------------------------------------------------------------------
+
+/// Minimum unsigned bit width needed to represent `v` (`0 -> 0`, `1 -> 1`, `2 -> 2`, ...).
+pub fn count_ubits(v: u32) -> u32 {
+    if v == 0u32 {
+        return 0u32
+    }
+    let n: u32 = 0u32
+    let x: u32 = v
+    while x != 0u32 {
+        x = x >> 1u32
+        n += 1u32
+    }
+    n
+}
+
+/// Minimum signed two's-complement bit width needed to represent `v`
+/// (`0 -> 0`, `-1 -> 1`, `1 -> 2`, `-2 -> 2`, `2 -> 3`, matching `swf 0.5.0`).
+@overflow(wrap)
+pub fn count_sbits(v: i32) -> u32 {
+    if v == 0i32 {
+        return 0u32
+    }
+    if v == -1i32 {
+        return 1u32
+    }
+    if v < 0i32 {
+        let inv: u32 = v.to_u32() ^ 0xFFFF_FFFFu32
+        return count_ubits(inv) + 1u32
+    }
+    count_ubits(v.to_u32()) + 1u32
+}
+
+/// Minimum signed bit width needed to represent `Fixed16`.
+@inline(always)
+pub fn count_fbits(v: Fixed16) -> u32 {
+    count_sbits(v.raw)
+}
+
+/// Maximum of two `u32` values.
+@inline(always)
+pub fn max_u32(a: u32, b: u32) -> u32 {
+    if a >= b { a } else { b }
+}
+
+/// MSB-first SWF bitstream writer appending packed bytes into a caller `Vec<u8>`.
+@derive(Copy, Eq, Show)
+pub struct BitWriter {
+    pub bit_buf: u64
+    pub bit_count: u32
+}
+
+/// Construct an empty `BitWriter`.
+@inline(always)
+pub fn BitWriter.new() -> BitWriter {
+    BitWriter { bit_buf: 0u64, bit_count: 0u32 }
+}
+
+/// Write a single bit (`bool`) MSB-first.
+@inline(always)
+pub fn bw_write_bool(mut out: Vec<u8>, mut bw: BitWriter, bit: bool) {
+    bw.bit_buf = (bw.bit_buf << 1u64) | (if bit { 1u64 } else { 0u64 })
+    bw.bit_count += 1u32
+    if bw.bit_count >= 8u32 {
+        bw.bit_count -= 8u32
+        out.push(((bw.bit_buf >> bw.bit_count.to_u64()) & 0xFFu64).to_u8())
+    }
+}
+
+/// Write `n` unsigned bits (`0 <= n <= 32`) MSB-first.
+pub fn bw_write_ubits(mut out: Vec<u8>, mut bw: BitWriter, n: u32, val: u32) fails { SwfError } {
+    if n == 0u32 {
+        return
+    }
+    if n > 32u32 {
+        fail .InvalidBitWidth { bits: n }
+    }
+    let masked: u64 = if n == 32u32 {
+        val.to_u64()
+    } else {
+        val.to_u64() & ((1u64 << n.to_u64()) - 1u64)
+    }
+    bw.bit_buf = (bw.bit_buf << n.to_u64()) | masked
+    bw.bit_count += n
+    while bw.bit_count >= 8u32 {
+        bw.bit_count -= 8u32
+        out.push(((bw.bit_buf >> bw.bit_count.to_u64()) & 0xFFu64).to_u8())
+    }
+}
+
+/// Write `n` signed bits (`0 <= n <= 32`) MSB-first.
+@inline(always)
+@overflow(wrap)
+pub fn bw_write_sbits(mut out: Vec<u8>, mut bw: BitWriter, n: u32, val: i32) fails { SwfError } {
+    bw_write_ubits(mut out, mut bw, n, val.to_u32())?
+}
+
+/// Write `n` signed 16.16 fixed-point bits (`FB[n]`) MSB-first.
+@inline(always)
+pub fn bw_write_fbits(mut out: Vec<u8>, mut bw: BitWriter, n: u32, val: Fixed16) fails { SwfError } {
+    bw_write_sbits(mut out, mut bw, n, val.raw)?
+}
+
+/// Flush any remaining partial byte in `bw` with trailing zero bits.
+@inline(always)
+pub fn bw_flush_byte(mut out: Vec<u8>, mut bw: BitWriter) {
+    if bw.bit_count > 0u32 {
+        let pad: u64 = (8u32 - bw.bit_count).to_u64()
+        out.push(((bw.bit_buf << pad) & 0xFFu64).to_u8())
+        bw.bit_buf = 0u64
+        bw.bit_count = 0u32
+    }
+}
+
+/// Write a canonical minimal-bit-width SWF `RECT` into `out`.
+pub fn write_rectangle(mut out: Vec<u8>, r: Rectangle) fails { SwfError } {
+    let nb: u32 = max_u32(
+        max_u32(count_sbits(r.x_min), count_sbits(r.x_max)),
+        max_u32(count_sbits(r.y_min), count_sbits(r.y_max)),
+    )
+    if nb > 31u32 {
+        fail .InvalidWriterInput
+    }
+    let bw: BitWriter = BitWriter.new()
+    bw_write_ubits(mut out, mut bw, 5u32, nb)?
+    bw_write_sbits(mut out, mut bw, nb, r.x_min)?
+    bw_write_sbits(mut out, mut bw, nb, r.x_max)?
+    bw_write_sbits(mut out, mut bw, nb, r.y_min)?
+    bw_write_sbits(mut out, mut bw, nb, r.y_max)?
+    bw_flush_byte(mut out, mut bw)
+}
+
+/// Write a canonical minimal-bit-width SWF `MATRIX` into `out`.
+pub fn write_matrix(mut out: Vec<u8>, m: Matrix) fails { SwfError } {
+    let bw: BitWriter = BitWriter.new()
+    let has_scale: bool = m.a.raw != 65536i32 || m.d.raw != 65536i32
+    bw_write_bool(mut out, mut bw, has_scale)
+    if has_scale {
+        let nb: u32 = max_u32(count_fbits(m.a), count_fbits(m.d))
+        if nb > 31u32 {
+            fail .InvalidWriterInput
+        }
+        bw_write_ubits(mut out, mut bw, 5u32, nb)?
+        bw_write_fbits(mut out, mut bw, nb, m.a)?
+        bw_write_fbits(mut out, mut bw, nb, m.d)?
+    }
+    let has_rot: bool = m.b.raw != 0i32 || m.c.raw != 0i32
+    bw_write_bool(mut out, mut bw, has_rot)
+    if has_rot {
+        let nb: u32 = max_u32(count_fbits(m.b), count_fbits(m.c))
+        if nb > 31u32 {
+            fail .InvalidWriterInput
+        }
+        bw_write_ubits(mut out, mut bw, 5u32, nb)?
+        bw_write_fbits(mut out, mut bw, nb, m.b)?
+        bw_write_fbits(mut out, mut bw, nb, m.c)?
+    }
+    let tbits: u32 = max_u32(count_sbits(m.tx), count_sbits(m.ty))
+    if tbits > 31u32 {
+        fail .InvalidWriterInput
+    }
+    bw_write_ubits(mut out, mut bw, 5u32, tbits)?
+    bw_write_sbits(mut out, mut bw, tbits, m.tx)?
+    bw_write_sbits(mut out, mut bw, tbits, m.ty)?
+    bw_flush_byte(mut out, mut bw)
+}
+
+/// Write a canonical minimal-bit-width SWF `CXFORM` (`has_alpha = false`) or `CXFORMWITHALPHA` (`has_alpha = true`).
+pub fn write_color_transform(mut out: Vec<u8>, ct: ColorTransform, has_alpha: bool) fails { SwfError } {
+    let has_mult: bool = !ct.r_mult.is_one()
+        || !ct.g_mult.is_one()
+        || !ct.b_mult.is_one()
+        || (has_alpha && !ct.a_mult.is_one())
+    let has_add: bool = ct.r_add != 0i16
+        || ct.g_add != 0i16
+        || ct.b_add != 0i16
+        || (has_alpha && ct.a_add != 0i16)
+    let nb: u32 = 0u32
+    if has_mult {
+        nb = max_u32(nb, count_sbits(ct.r_mult.raw.to_i32()))
+        nb = max_u32(nb, count_sbits(ct.g_mult.raw.to_i32()))
+        nb = max_u32(nb, count_sbits(ct.b_mult.raw.to_i32()))
+        if has_alpha {
+            nb = max_u32(nb, count_sbits(ct.a_mult.raw.to_i32()))
+        }
+    }
+    if has_add {
+        nb = max_u32(nb, count_sbits(ct.r_add.to_i32()))
+        nb = max_u32(nb, count_sbits(ct.g_add.to_i32()))
+        nb = max_u32(nb, count_sbits(ct.b_add.to_i32()))
+        if has_alpha {
+            nb = max_u32(nb, count_sbits(ct.a_add.to_i32()))
+        }
+    }
+    if nb > 15u32 {
+        fail .InvalidWriterInput
+    }
+    let bw: BitWriter = BitWriter.new()
+    bw_write_bool(mut out, mut bw, has_add)
+    bw_write_bool(mut out, mut bw, has_mult)
+    bw_write_ubits(mut out, mut bw, 4u32, nb)?
+    if has_mult {
+        bw_write_sbits(mut out, mut bw, nb, ct.r_mult.raw.to_i32())?
+        bw_write_sbits(mut out, mut bw, nb, ct.g_mult.raw.to_i32())?
+        bw_write_sbits(mut out, mut bw, nb, ct.b_mult.raw.to_i32())?
+        if has_alpha {
+            bw_write_sbits(mut out, mut bw, nb, ct.a_mult.raw.to_i32())?
+        }
+    }
+    if has_add {
+        bw_write_sbits(mut out, mut bw, nb, ct.r_add.to_i32())?
+        bw_write_sbits(mut out, mut bw, nb, ct.g_add.to_i32())?
+        bw_write_sbits(mut out, mut bw, nb, ct.b_add.to_i32())?
+        if has_alpha {
+            bw_write_sbits(mut out, mut bw, nb, ct.a_add.to_i32())?
+        }
+    }
+    bw_flush_byte(mut out, mut bw)
+}
+
+/// Write `RGB` (3 bytes) into `out`.
+@inline(always)
+pub fn write_rgb(mut out: Vec<u8>, c: Color) {
+    out.push(c.r)
+    out.push(c.g)
+    out.push(c.b)
+}
+
+/// Write `RGBA` (4 bytes) into `out`.
+@inline(always)
+pub fn write_rgba(mut out: Vec<u8>, c: Color) {
+    out.push(c.r)
+    out.push(c.g)
+    out.push(c.b)
+    out.push(c.a)
+}

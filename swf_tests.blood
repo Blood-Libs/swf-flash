@@ -1,0 +1,759 @@
+/// Unit & upstream-vector tests for SWF primitives, MSB-first bitstream,
+/// pure-Blood Zlib/DEFLATE/Adler-32, FWS/CWS/ZWS headers, RawTagIter,
+/// control/metadata/asset/script/font/edit-text tags, DefineSprite recursion,
+/// SwfLimits anti-zip-bomb guards, and SwfWriter FWS/CWS round-trips.
+namespace swf_flash
+
+// ---------------------------------------------------------------------------
+// 1. Bitstream Primitives & Upstream Ruffle `swf 0.5.0` Bit Vectors
+// ---------------------------------------------------------------------------
+
+test "bitstream_ub_sb_fb_upstream_vectors" {
+    // Ruffle `read::tests::read_bit`, `read_ubits`, `read_sbits`
+    let buf: [u8; 2] = [0x55u8, 0x25u8] // 0b01010101, 0b00100101
+    let br: BitReader = BitReader.from_slice(buf)
+    let expected_u: [u32; 8] = [1u32, 1u32, 1u32, 1u32, 0u32, 2u32, 1u32, 1u32]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert read_ubits(buf, mut br, 2u32)? == expected_u[i]
+        i += 1u64
+    }
+
+    let br_s: BitReader = BitReader.from_slice(buf)
+    let expected_s: [i32; 8] = [1i32, 1i32, 1i32, 1i32, 0i32, -2i32, 1i32, 1i32]
+    let j: u64 = 0u64
+    while j < 8u64 {
+        assert read_sbits(buf, mut br_s, 2u32)? == expected_s[j]
+        j += 1u64
+    }
+
+    // Ruffle `read::tests::read_fbits`
+    let fb0: [u8; 1] = [0u8]
+    let b0: BitReader = BitReader.from_slice(fb0)
+    assert read_fbits(fb0, mut b0, 5u32)? == Fixed16.zero()
+
+    let fb_pos: [u8; 3] = [0x40u8, 0x00u8, 0x00u8]
+    let bp: BitReader = BitReader.from_slice(fb_pos)
+    assert read_fbits(fb_pos, mut bp, 17u32)? == Fixed16.from_f64(0.5)
+
+    let fb_neg: [u8; 2] = [0x80u8, 0x00u8]
+    let bn: BitReader = BitReader.from_slice(fb_neg)
+    assert read_fbits(fb_neg, mut bn, 16u32)? == Fixed16.from_f64(-0.5)
+
+    // Ruffle `write::tests::write_fbits`: [1.0, -1.0] in 18 bits each
+    let out: Vec<u8> = Vec.new()
+    let bw: BitWriter = BitWriter.new()
+    bw_write_fbits(mut out, mut bw, 18u32, Fixed16.one())?
+    bw_write_fbits(mut out, mut bw, 18u32, Fixed16.from_bits(-65536i32))?
+    bw_flush_byte(mut out, mut bw)
+    assert out.len() == 5u64
+    assert out[0u64] == 0x40u8
+    assert out[1u64] == 0x00u8
+    assert out[2u64] == 0x30u8
+    assert out[3u64] == 0x00u8
+    assert out[4u64] == 0x00u8
+}
+
+test "bit_width_calculators_and_fixed8_upstream_vectors" {
+    // Ruffle `write::tests::count_ubits` & `count_sbits`
+    assert count_ubits(0u32) == 0u32
+    assert count_ubits(1u32) == 1u32
+    assert count_ubits(2u32) == 2u32
+    assert count_ubits(0x3D00u32) == 14u32
+
+    assert count_sbits(0i32) == 0u32
+    assert count_sbits(1i32) == 2u32
+    assert count_sbits(2i32) == 3u32
+    assert count_sbits(0x3D00i32) == 15u32
+    assert count_sbits(-1i32) == 1u32
+    assert count_sbits(-2i32) == 2u32
+    assert count_sbits(-0x3555i32) == 15u32
+
+    // Ruffle `read::tests::read_fixed8`: [0.0, 1.0, 6.5, -20.75]
+    let f8_bytes: [u8; 8] = [0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x80u8, 0x06u8, 0x40u8, 0xEBu8]
+    let (v0, p1) = read_i16_le_at(f8_bytes, 0u64, 8u64)?
+    let (v1, p2) = read_i16_le_at(f8_bytes, p1, 8u64)?
+    let (v2, p3) = read_i16_le_at(f8_bytes, p2, 8u64)?
+    let (v3, _) = read_i16_le_at(f8_bytes, p3, 8u64)?
+    assert Fixed8.from_bits(v0) == Fixed8.zero()
+    assert Fixed8.from_bits(v1) == Fixed8.one()
+    assert Fixed8.from_bits(v2) == Fixed8.from_f64(6.5)
+    assert Fixed8.from_bits(v3) == Fixed8.from_f64(-20.75)
+}
+
+test "encoded_u32_upstream_vectors_and_round_trip" {
+    let cases: [u32; 7] = [0u32, 2u32, 127u32, 129u32, 0x19C081u32, 0xF000_0000u32, 0xFFFF_FFFFu32]
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let buf: Vec<u8> = Vec.new()
+        write_encoded_u32(mut buf, cases[i])
+        let (decoded, end_pos) = read_encoded_u32_at(buf.view_of(), 0u64, buf.len())?
+        assert decoded == cases[i]
+        assert end_pos == buf.len()
+        i += 1u64
+    }
+    // 5th byte upper 4 bits ignored (matches Flash/Ruffle)
+    let over5: [u8; 5] = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0xFFu8]
+    let (v, p) = read_encoded_u32_at(over5, 0u64, 5u64)?
+    assert v == 0xF000_0000u32
+    assert p == 5u64
+}
+
+test "rectangle_matrix_colortransform_upstream_vectors" {
+    // Ruffle `read_rectangle_zero`
+    let rzero_bytes: [u8; 1] = [0u8]
+    let (rz, p0) = read_rectangle_at(rzero_bytes, 0u64, 1u64)?
+    assert rz == Rectangle.zero()
+    assert p0 == 1u64
+
+    // Ruffle `read_rectangle_signed`: [-20, 20, -20, 20] twips
+    let rsigned_bytes: [u8; 4] = [0x35u8, 0x8Au8, 0x58u8, 0xA0u8]
+    let (rs, p1) = read_rectangle_at(rsigned_bytes, 0u64, 4u64)?
+    assert rs == Rectangle { x_min: -20i32, x_max: 20i32, y_min: -20i32, y_max: 20i32 }
+    assert p1 == 4u64
+
+    // Ruffle `read_matrix`: identity with 1-bit translate = 0
+    let mid_bytes: [u8; 2] = [0x02u8, 0x00u8]
+    let (mi, pm) = read_matrix_at(mid_bytes, 0u64, 2u64)?
+    assert mi == Matrix.identity()
+    assert pm == 2u64
+
+    // Full Matrix round-trip (scale + rotate/skew + negative/positive translate)
+    let m: Matrix = Matrix {
+        a: Fixed16.from_f64(2.5),
+        b: Fixed16.from_f64(-0.25),
+        c: Fixed16.from_f64(0.75),
+        d: Fixed16.from_f64(-1.5),
+        tx: -12800i32,
+        ty: 9600i32,
+    }
+    let mbuf: Vec<u8> = Vec.new()
+    write_matrix(mut mbuf, m)?
+    let (m2, mp) = read_matrix_at(mbuf.view_of(), 0u64, mbuf.len())?
+    assert m2 == m
+    assert mp == mbuf.len()
+
+    // ColorTransform RGB & RGBA round-trips
+    let ct: ColorTransform = ColorTransform {
+        r_mult: Fixed8.from_bits(128i16),
+        g_mult: Fixed8.from_bits(320i16),
+        b_mult: Fixed8.from_bits(-64i16),
+        a_mult: Fixed8.from_bits(200i16),
+        r_add: -40i16,
+        g_add: 120i16,
+        b_add: 0i16,
+        a_add: -15i16,
+    }
+    let cbuf: Vec<u8> = Vec.new()
+    write_color_transform(mut cbuf, ct, true)?
+    let (ct2, cp) = read_color_transform_at(cbuf.view_of(), 0u64, cbuf.len(), true)?
+    assert ct2 == ct
+    assert cp == cbuf.len()
+
+    // RGB only (alpha untouched = 1.0 mult, 0 add)
+    let cbuf_rgb: Vec<u8> = Vec.new()
+    write_color_transform(mut cbuf_rgb, ct, false)?
+    let (ct_rgb, _) = read_color_transform_at(cbuf_rgb.view_of(), 0u64, cbuf_rgb.len(), false)?
+    assert ct_rgb.r_mult == ct.r_mult && ct_rgb.g_add == ct.g_add
+    assert ct_rgb.a_mult == Fixed8.one() && ct_rgb.a_add == 0i16
+}
+
+// ---------------------------------------------------------------------------
+// 2. Pure-Blood Zlib / DEFLATE (Stored, Fixed, Dynamic Huffman) & Adler-32
+// ---------------------------------------------------------------------------
+
+test "zlib_adler32_and_dynamic_huffman_interop" {
+    // RFC 1950 standard Adler-32("Wikipedia") == 0x11E60398
+    assert adler32(std.bytes.of_str("Wikipedia").view_of()) == 0x11E6_0398u32
+    assert adler32([]) == 1u32
+
+    // Real zlib level-9 dynamic Huffman (btype=2) stream generated by standard C zlib
+    let dyn_zlib: [u8; 312] = [
+        0x78u8, 0xdau8, 0xedu8, 0x91u8, 0xcdu8, 0x4eu8, 0x23u8, 0x41u8, 0x0cu8, 0x84u8, 0x5fu8, 0xa5u8,
+        0xb8u8, 0xb7u8, 0x56u8, 0x24u8, 0xfcu8, 0x2cu8, 0x70u8, 0x4bu8, 0x02u8, 0x39u8, 0x05u8, 0xb1u8,
+        0x62u8, 0x90u8, 0xf6u8, 0xecu8, 0xeeu8, 0xf6u8, 0xccu8, 0x98u8, 0xf4u8, 0x8cu8, 0x9bu8, 0x6eu8,
+        0x4fu8, 0x7eu8, 0x78u8, 0x7au8, 0x14u8, 0x58u8, 0x0eu8, 0xfbu8, 0x08u8, 0x2bu8, 0xedu8, 0xc1u8,
+        0x55u8, 0x87u8, 0x92u8, 0x6cu8, 0x7fu8, 0xaau8, 0xe6u8, 0xf7u8, 0x7au8, 0x76u8, 0x8bu8, 0x78u8,
+        0x1cu8, 0x69u8, 0x90u8, 0x80u8, 0x7eu8, 0x6au8, 0xdbu8, 0x81u8, 0x46u8, 0xf8u8, 0xa4u8, 0x61u8,
+        0x8bu8, 0x1du8, 0x17u8, 0x69u8, 0x25u8, 0x90u8, 0x89u8, 0x8eu8, 0x77u8, 0xb8u8, 0xe7u8, 0x56u8,
+        0x46u8, 0x6eu8, 0x7au8, 0xcau8, 0x7cu8, 0xe9u8, 0xf0u8, 0x2bu8, 0x51u8, 0xe0u8, 0x27u8, 0xffu8,
+        0xcau8, 0xc1u8, 0x2eu8, 0xdcu8, 0x77u8, 0x96u8, 0x8bu8, 0x18u8, 0x3bu8, 0xdcu8, 0xebu8, 0x62u8,
+        0xb9u8, 0x9au8, 0x3bu8, 0x34u8, 0xc7u8, 0xc1u8, 0x6bu8, 0x5au8, 0x25u8, 0xaau8, 0xd5u8, 0xe1u8,
+        0xe1u8, 0x90u8, 0xb5u8, 0xd8u8, 0xa2u8, 0x56u8, 0xb6u8, 0xeau8, 0xb0u8, 0x2eu8, 0x34u8, 0xf0u8,
+        0x86u8, 0x3cu8, 0x27u8, 0x87u8, 0x86u8, 0x6du8, 0x49u8, 0x61u8, 0xdbu8, 0x15u8, 0x9du8, 0xc6u8,
+        0xb8u8, 0xd2u8, 0xa4u8, 0xc5u8, 0x61u8, 0x2du8, 0x89u8, 0x17u8, 0x66u8, 0x45u8, 0xfcu8, 0x64u8,
+        0x5cu8, 0x1du8, 0x1eu8, 0xd9u8, 0x28u8, 0x92u8, 0x91u8, 0x43u8, 0x13u8, 0x8au8, 0x64u8, 0xdbu8,
+        0xc8u8, 0x20u8, 0xa7u8, 0x3du8, 0x5fu8, 0x87u8, 0x97u8, 0x62u8, 0x75u8, 0xa3u8, 0xb5u8, 0x26u8,
+        0xaeu8, 0x75u8, 0x7eu8, 0x86u8, 0x97u8, 0x9eu8, 0xf1u8, 0x36u8, 0x49u8, 0xd8u8, 0xc2u8, 0x17u8,
+        0xddu8, 0x8fu8, 0x68u8, 0xf5u8, 0x80u8, 0xd7u8, 0x69u8, 0xc8u8, 0x15u8, 0xbau8, 0xe3u8, 0x02u8,
+        0xebu8, 0x19u8, 0x89u8, 0xdeu8, 0x8fu8, 0x88u8, 0xdau8, 0x61u8, 0x36u8, 0xbfu8, 0xb8u8, 0xbcu8,
+        0xbau8, 0xfeu8, 0x79u8, 0x73u8, 0x7bu8, 0xfeu8, 0x03u8, 0xcfu8, 0x9cu8, 0x99u8, 0x8cu8, 0x23u8,
+        0xf6u8, 0x5au8, 0x62u8, 0xbdu8, 0x43u8, 0x3du8, 0xb1u8, 0xfeu8, 0xadu8, 0x9fu8, 0x84u8, 0xdfu8,
+        0x66u8, 0xd4u8, 0x7du8, 0x4eu8, 0x7bu8, 0x82u8, 0xf9u8, 0xa3u8, 0xe1u8, 0xf4u8, 0x3fu8, 0x06u8,
+        0xb2u8, 0x22u8, 0x07u8, 0x50u8, 0xcau8, 0x3du8, 0xc1u8, 0x27u8, 0x1eu8, 0x23u8, 0xbau8, 0xa4u8,
+        0x7bu8, 0xf8u8, 0x34u8, 0x15u8, 0x78u8, 0xdeu8, 0x71u8, 0x42u8, 0x57u8, 0x28u8, 0x0au8, 0x8fu8,
+        0x86u8, 0x56u8, 0x03u8, 0x25u8, 0x78u8, 0xb1u8, 0x81u8, 0x32u8, 0x76u8, 0x1cu8, 0x4cu8, 0x0bu8,
+        0x6cu8, 0x2fu8, 0xb9u8, 0xa2u8, 0x95u8, 0x03u8, 0xc7u8, 0x9bu8, 0x2fu8, 0x9bu8, 0x5du8, 0x9fu8,
+        0xa1u8, 0xf9u8, 0xdfu8, 0xd5u8, 0xbfu8, 0xd2u8, 0xd5u8, 0x07u8, 0xc0u8, 0x3fu8, 0x2fu8, 0xdau8,
+    ]
+    let inflated: Vec<u8> = zlib_decompress(dyn_zlib, 4096u64)?
+    assert inflated.len() == 855u64
+    let expected_prefix: Vec<u8> = std.bytes.of_str("SWF19 dynamic huffman block verification:")
+    let k: u64 = 0u64
+    while k < expected_prefix.len() {
+        assert inflated[k] == expected_prefix[k]
+        k += 1u64
+    }
+
+    // Anti-zip-bomb max_out cap must reject with LimitExceeded
+    let bomb: Result<Vec<u8>, SwfError> = try zlib_decompress(dyn_zlib, 100u64)
+    assert bomb is .Err(.LimitExceeded { .. })
+
+    // Corrupted Adler-32 trailer must fail with Adler32Mismatch
+    let bad_adler: Vec<u8> = Vec.with_capacity_u8(312u64)
+    bad_adler.push_bytes(dyn_zlib)
+    bad_adler[311u64] = bad_adler[311u64] ^ 0x01u8
+    let bad_res: Result<Vec<u8>, SwfError> = try zlib_decompress(bad_adler.view_of(), 4096u64)
+    assert bad_res is .Err(.Adler32Mismatch { .. })
+
+    // Compress + decompress round-trip with our pure-Blood LZ77+Fixed Huffman compressor
+    let compressed: Vec<u8> = zlib_compress(inflated.view_of())
+    assert compressed.len() < inflated.len()
+    let rt: Vec<u8> = zlib_decompress(compressed.view_of(), 4096u64)?
+    assert rt.len() == inflated.len()
+    let m: u64 = 0u64
+    while m < inflated.len() {
+        assert rt[m] == inflated[m]
+        m += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Headers (`FWS`, `CWS`, `ZWS`, `GFX`, `CFX`), Limits & Errors
+// ---------------------------------------------------------------------------
+
+test "swf_headers_fws_cws_zws_and_anti_zip_bomb_limits" {
+    // Reject invalid magic, version 0, and uncompressed_len < 8
+    assert !is_swf_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    let r_magic: Result<SwfPrefix, SwfError> = try parse_prefix([0x41u8, 0x42u8, 0x43u8, 19u8, 20u8, 0u8, 0u8, 0u8])
+    assert r_magic is .Err(.InvalidMagic)
+    let r_ver0: Result<SwfPrefix, SwfError> = try parse_prefix([0x46u8, 0x57u8, 0x53u8, 0u8, 20u8, 0u8, 0u8, 0u8])
+    assert r_ver0 is .Err(.InvalidVersion)
+    let r_len: Result<SwfPrefix, SwfError> = try parse_prefix([0x46u8, 0x57u8, 0x53u8, 19u8, 7u8, 0u8, 0u8, 0u8])
+    assert r_len is .Err(.InvalidLength { .. })
+
+    // ZWS LZMA header inspection & clear UnsupportedCompression + SwfLimits enforcement
+    let zws_fake: [u8; 20] = [
+        0x5Au8, 0x57u8, 0x53u8, 19u8, // "ZWS", v19
+        0x00u8, 0x10u8, 0x00u8, 0x00u8, // uncompressed_len = 4096
+        0x03u8, 0x00u8, 0x00u8, 0x00u8, // compressed_len = 3
+        0x5Du8, 0x00u8, 0x00u8, 0x10u8, 0x00u8, // 5B LZMA props (lc=3, lp=0, pb=2, dict=1MiB)
+        0x00u8, 0x01u8, 0x02u8,
+    ]
+    assert is_swf_bytes(zws_fake)
+    let zinfo: ZwsHeaderInfo = parse_zws_header_info(zws_fake, SwfLimits.default_val())?
+    assert zinfo.version == 19u8
+    assert zinfo.uncompressed_len == 4096u32
+    assert zinfo.compressed_len == 3u32
+    assert zinfo.lzma_props[0u64] == 0x5Du8
+
+    let z_res: Result<SwfBuffer, SwfError> = try decompress_swf(zws_fake)
+    assert z_res is .Err(.UnsupportedCompression)
+
+    // Strict SwfLimits rejects huge declared uncompressed_len BEFORE allocating
+    let tiny_limits: SwfLimits = SwfLimits.default_val()
+    tiny_limits.max_uncompressed_bytes = 512u64
+    let z_bomb: Result<SwfBuffer, SwfError> = try decompress_swf_with_limits(zws_fake, tiny_limits)
+    assert z_bomb is .Err(.LimitExceeded { .. })
+
+    // CWS round-trip via SwfWriter
+    let w: SwfWriter = SwfWriter.new(
+        .Zlib,
+        19u8,
+        Rectangle.from_pixels(0i32, 800i32, 0i32, 600i32),
+        Fixed8.from_int(60i16),
+        2u16,
+    )?
+    w.tags.write_file_attributes(FileAttributes.from_bits_truncate(
+        FILE_ATTR_IS_ACTION_SCRIPT_3 | FILE_ATTR_HAS_METADATA | FILE_ATTR_USE_GPU,
+    ))?
+    w.tags.write_set_background_color(Color.rgb(0x10u8, 0x20u8, 0x30u8))?
+    w.tags.write_metadata(std.bytes.of_str("<rdf:RDF><dc:title>SwfFlash</dc:title></rdf:RDF>").view_of())?
+    w.tags.write_show_frame()?
+    w.tags.write_show_frame()?
+    let cws_bytes: Vec<u8> = w.finish()?
+
+    assert cws_bytes[0u64] == 0x43u8 && cws_bytes[1u64] == 0x57u8 && cws_bytes[2u64] == 0x53u8
+    let doc: SwfDocument = parse_swf(cws_bytes.view_of())?
+    assert doc.header.header.compression is .Zlib
+    assert doc.header.header.version == 19u8
+    assert doc.header.header.stage_size == Rectangle.from_pixels(0i32, 800i32, 0i32, 600i32)
+    assert doc.header.header.frame_rate == Fixed8.from_int(60i16)
+    assert doc.header.header.num_frames == 2u16
+    assert doc.header.file_attributes.is_action_script_3()
+    assert doc.header.file_attributes.has_metadata()
+    assert doc.header.file_attributes.use_gpu()
+    assert !doc.header.file_attributes.use_direct_blit()
+    assert doc.header.has_background_color
+    assert doc.header.background_color == Color.rgb(0x10u8, 0x20u8, 0x30u8)
+    assert doc.tags.len() == 5u64
+}
+
+// ---------------------------------------------------------------------------
+// 4. Control, Metadata, Scripts, Assets, FontInfo & EditText Tags Round-Trip
+// ---------------------------------------------------------------------------
+
+test "control_metadata_assets_and_scripts_round_trip" {
+    let w: SwfWriter = SwfWriter.new(
+        .None,
+        19u8,
+        Rectangle.from_pixels(0i32, 640i32, 0i32, 480i32),
+        Fixed8.from_int(30i16),
+        3u16,
+    )?
+    w.tags.write_file_attributes(FileAttributes.from_bits_truncate(
+        FILE_ATTR_IS_ACTION_SCRIPT_3 | FILE_ATTR_USE_NETWORK_SANDBOX,
+    ))?
+    w.tags.write_set_background_color(Color.rgb(255u8, 240u8, 220u8))?
+    w.tags.write_protect(std.bytes.of_str("d41d8cd98f00b204e9800998ecf8427e").view_of())?
+    w.tags.write_script_limits(256u16, 15u16)?
+    w.tags.write_set_tab_index(4u16, 12u16)?
+    w.tags.write_frame_label(std.bytes.of_str("intro_scene").view_of(), true)?
+
+    let exports: Vec<IdNameEntry> = Vec.new()
+    exports.push(IdNameEntry { id: 10u16, name: std.bytes.of_str("HeroClip") })
+    exports.push(IdNameEntry { id: 11u16, name: std.bytes.of_str("CoinShape") })
+    w.tags.write_export_assets(exports.view_of())?
+
+    let syms: Vec<IdNameEntry> = Vec.new()
+    syms.push(IdNameEntry { id: 0u16, name: std.bytes.of_str("MainDocument") })
+    syms.push(IdNameEntry { id: 10u16, name: std.bytes.of_str("com.game.Hero") })
+    w.tags.write_symbol_class(syms.view_of())?
+
+    let scenes: Vec<FrameLabelEntry> = Vec.new()
+    scenes.push(FrameLabelEntry { frame_num: 0u32, label: std.bytes.of_str("Scene 1") })
+    scenes.push(FrameLabelEntry { frame_num: 200u32, label: std.bytes.of_str("Scene 2") })
+    let flabels: Vec<FrameLabelEntry> = Vec.new()
+    flabels.push(FrameLabelEntry { frame_num: 129u32, label: std.bytes.of_str("boss_fight") })
+    w.tags.write_scene_and_frame_labels(scenes.view_of(), flabels.view_of())?
+
+    let action_code: [u8; 6] = [0x96u8, 0x02u8, 0x00u8, 0x00u8, 0x26u8, 0x00u8]
+    w.tags.write_do_action(action_code)?
+    w.tags.write_do_init_action(10u16, action_code)?
+    let abc_bytes: [u8; 8] = [0x10u8, 0x00u8, 0x2Eu8, 0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    w.tags.write_do_abc(abc_bytes)?
+    w.tags.write_do_abc2(1u32, std.bytes.of_str("frame1/DoABC").view_of(), abc_bytes)?
+    w.tags.write_show_frame()?
+
+    let bytes: Vec<u8> = w.finish()?
+    let doc: SwfDocument = parse_swf(bytes.view_of())?
+    assert doc.tags.len() == 14u64
+
+    // Verify Protect, ScriptLimits, SetTabIndex, FrameLabel, ExportAssets, SymbolClass, SceneLabels, DoABC2
+    match doc.tags.get_view(2u64) ?? { assert false; return } {
+        .Protect { password } => {
+            assert password is .Some(_)
+        }
+        _ => assert false,
+    }
+    match doc.tags.get_view(3u64) ?? { assert false; return } {
+        .ScriptLimits { limits } => {
+            assert limits.max_recursion_depth == 256u16
+            assert limits.timeout_in_seconds == 15u16
+        }
+        _ => assert false,
+    }
+    match doc.tags.get_view(4u64) ?? { assert false; return } {
+        .SetTabIndex { tab } => {
+            assert tab.depth == 4u16 && tab.tab_index == 12u16
+        }
+        _ => assert false,
+    }
+    match doc.tags.get_view(5u64) ?? { assert false; return } {
+        .FrameLabel { label, is_anchor } => {
+            assert label.len() == 11u64 && is_anchor
+        }
+        _ => assert false,
+    }
+    match doc.tags.get_view(6u64) ?? { assert false; return } {
+        .ExportAssets { entries } => {
+            assert entries.len() == 2u64
+            assert entries[0u64].id == 10u16 && entries[1u64].id == 11u16
+        }
+        _ => assert false,
+    }
+    match doc.tags.get_view(7u64) ?? { assert false; return } {
+        .SymbolClass { entries } => {
+            assert entries.len() == 2u64
+            assert entries[0u64].id == 0u16 && entries[1u64].id == 10u16
+        }
+        _ => assert false,
+    }
+    match doc.tags.get_view(8u64) ?? { assert false; return } {
+        .DefineSceneAndFrameLabelData { scenes, frame_labels } => {
+            assert scenes.len() == 2u64 && scenes[1u64].frame_num == 200u32
+            assert frame_labels.len() == 1u64 && frame_labels[0u64].frame_num == 129u32
+        }
+        _ => assert false,
+    }
+    match doc.tags.get_view(12u64) ?? { assert false; return } {
+        .DoAbc2 { flags, name, data } => {
+            assert flags == 1u32
+            assert name.len() == 12u64
+            assert data.len() == 8u64 && data[2u64] == 0x2Eu8
+        }
+        _ => assert false,
+    }
+}
+
+test "media_assets_font_info_and_edit_text_round_trip" {
+    let w: SwfWriter = SwfWriter.new(
+        .None,
+        14u8,
+        Rectangle.from_pixels(0i32, 550i32, 0i32, 400i32),
+        Fixed8.from_int(24i16),
+        1u16,
+    )?
+    // DefineBits (6) with >= 63 bytes to exercise long RecordHeader
+    let jpeg_blob: Vec<u8> = Vec.filled<u8>(80u64, 0xA5u8)
+    jpeg_blob[0u64] = 0xFFu8
+    jpeg_blob[1u64] = 0xD8u8
+    w.tags.write_define_bits(1u16, jpeg_blob.view_of())?
+
+    // DefineBitsLossless (20) ColorMap8 + DefineBitsLossless2 (36) Rgb32
+    let zimg: [u8; 6] = [0x78u8, 0x9Cu8, 0x03u8, 0x00u8, 0x00u8, 0x01u8]
+    w.tags.write_define_bits_lossless(1u8, 2u16, .ColorMap8 { num_colors: 15u8 }, 16u16, 16u16, zimg)?
+    w.tags.write_define_bits_lossless(2u8, 3u16, .Rgb32, 32u16, 24u16, zimg)?
+
+    // DefineSound (14) MP3 44.1kHz 16-bit stereo
+    let snd: [u8; 4] = [0xFFu8, 0xFBu8, 0x90u8, 0x00u8]
+    w.tags.write_define_sound(
+        4u16,
+        SoundFormat { compression: .Mp3, sample_rate: 44100u16, is_16_bit: true, is_stereo: true },
+        44100u32,
+        snd,
+    )?
+
+    // DefineFontInfo2 (62) with wide UTF-16 codes
+    let codes: [u16; 4] = [65u16, 66u16, 67u16, 0x00E9u16]
+    w.tags.write_define_font_info(2u8, 5u16, std.bytes.of_str("Inter").view_of(), 0x03u8, 1u8, codes)?
+
+    // DefineEditText (37) with font, color, max_length, layout, and initial text
+    let et_flags: u16 = EDIT_TEXT_HAS_FONT
+        | EDIT_TEXT_HAS_TEXT_COLOR
+        | EDIT_TEXT_HAS_MAX_LENGTH
+        | EDIT_TEXT_HAS_LAYOUT
+        | EDIT_TEXT_HAS_TEXT
+        | EDIT_TEXT_MULTILINE
+        | EDIT_TEXT_WORD_WRAP
+    w.tags.write_define_edit_text(
+        6u16,
+        Rectangle.from_pixels(10i32, 310i32, 10i32, 90i32),
+        et_flags,
+        5u16,
+        [],
+        280u16,
+        Color.rgba(255u8, 255u8, 255u8, 255u8),
+        128u16,
+        2u8, // Center
+        40u16,
+        40u16,
+        -20i16,
+        60i16,
+        std.bytes.of_str("scoreText").view_of(),
+        std.bytes.of_str("Score: 9999").view_of(),
+    )?
+    w.tags.write_show_frame()?
+
+    let swf_bytes: Vec<u8> = w.finish()?
+    // Verify long header flag via RawTagIter
+    let hdr: SwfHeader = parse_uncompressed_header(swf_bytes.view_of())?
+    let rit: RawTagIter = RawTagIter.from_header(hdr)
+    let .Some(t0) = rit.next(swf_bytes.view_of())? else { assert false; return }
+    assert t0.code == TAG_DEFINE_BITS && t0.is_long && t0.data_len == 82u64
+
+    let doc: SwfDocument = parse_swf(swf_bytes.view_of())?
+    assert doc.tags.len() == 7u64
+    match doc.tags.get_view(1u64) ?? { assert false; return } {
+        .DefineBitsLossless { info, data } => {
+            assert info.version == 1u8 && info.id == 2u16 && info.width == 16u16
+            assert info.format == .ColorMap8 { num_colors: 15u8 }
+            assert data.len() == 6u64
+        }
+        _ => assert false,
+    }
+    match doc.tags.get_view(2u64) ?? { assert false; return } {
+        .DefineBitsLossless { info, .. } => {
+            assert info.version == 2u8 && info.id == 3u16 && info.format == .Rgb32
+        }
+        _ => assert false,
+    }
+    match doc.tags.get_view(3u64) ?? { assert false; return } {
+        .DefineSound { info, data } => {
+            assert info.id == 4u16 && info.format.compression == .Mp3
+            assert info.format.sample_rate == 44100u16 && info.format.is_16_bit && info.format.is_stereo
+            assert info.num_samples == 44100u32 && data.len() == 4u64
+        }
+        _ => assert false,
+    }
+    match doc.tags.get_view(4u64) ?? { assert false; return } {
+        .DefineFontInfo { info, name, code_table } => {
+            assert info.version == 2u8 && info.id == 5u16 && info.language == 1u8
+            assert name.len() == 5u64 && code_table.len() == 4u64 && code_table[3u64] == 0x00E9u16
+        }
+        _ => assert false,
+    }
+    match doc.tags.get_view(5u64) ?? { assert false; return } {
+        .DefineEditText { info, variable_name, initial_text, .. } => {
+            assert info.id == 6u16 && info.font_id == 5u16 && info.height == 280u16
+            assert info.max_length == 128u16 && info.align == 2u8 && info.indent == -20i16 && info.leading == 60i16
+            assert variable_name.len() == 9u64 && initial_text.len() == 11u64
+        }
+        _ => assert false,
+    }
+}
+
+test "define_sprite_nested_and_max_depth_limit" {
+    // Nested DefineSprite (depth 2) succeeds under default limits, fails under max_sprite_depth = 1
+    let inner: TagBuffer = TagBuffer.new(19u8)
+    inner.write_place_object(PlaceObjectSpec.place2(1u16, 1u16))?
+    inner.write_show_frame()?
+
+    let outer: TagBuffer = TagBuffer.new(19u8)
+    outer.write_define_sprite(20u16, 1u16, inner)?
+    outer.write_place_object(PlaceObjectSpec.place2(20u16, 2u16))?
+    outer.write_remove_object(RemoveObject { depth: 2u16, has_character_id: false, character_id: 0u16 })?
+    outer.write_show_frame()?
+
+    let w: SwfWriter = SwfWriter.new(.None, 19u8, Rectangle.from_pixels(0i32, 320i32, 0i32, 240i32), Fixed8.from_int(30i16), 1u16)?
+    w.tags.write_define_sprite(10u16, 2u16, outer)?
+    w.tags.write_show_frame()?
+    let swf_bytes: Vec<u8> = w.finish()?
+
+    let doc: SwfDocument = parse_swf(swf_bytes.view_of())?
+    assert doc.tags.len() == 2u64
+    match doc.tags.get_view(0u64) ?? { assert false; return } {
+        .DefineSprite { sprite } => {
+            assert sprite.id == 10u16 && sprite.num_frames == 2u16 && sprite.tags.len() == 4u64
+            match sprite.tags.get_view(0u64) ?? { assert false; return } {
+                .DefineSprite { sprite: child } => {
+                    assert child.id == 20u16 && child.num_frames == 1u16 && child.tags.len() == 2u64
+                }
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+
+    let shallow: SwfLimits = SwfLimits.default_val()
+    shallow.max_sprite_depth = 1u32
+    let err_res: Result<SwfDocument, SwfError> = try parse_swf_with_limits(swf_bytes.view_of(), shallow)
+    assert err_res is .Err(.MaxSpriteDepthExceeded { max_depth: 1u32 })
+}
+
+// ---------------------------------------------------------------------------
+// 5. Additional Targeted Unit & Error-Path Tests
+// ---------------------------------------------------------------------------
+
+test "bitstream_cross_byte_32bit_and_align_byte" {
+    let raw: [u8; 8] = [0xA5u8, 0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9Au8, 0xBCu8, 0xDEu8]
+    let br: BitReader = BitReader.from_slice(raw)
+    assert read_bool(raw, mut br)?
+    assert read_ubits(raw, mut br, 3u32)? == 2u32 // bits 010 of 0xA5 (1010_0101)
+    assert read_ubits(raw, mut br, 0u32)? == 0u32
+    assert read_sbits(raw, mut br, 0u32)? == 0i32
+    let big32: u32 = read_ubits(raw, mut br, 32u32)?
+    // Remaining 4 bits of 0xA5 (0x5) + 0x12, 0x34, 0x56 + top 4 bits of 0x78 (0x7)
+    assert big32 == 0x5123_4567u32
+    align_byte(mut br)
+    assert br.pos == 5u64
+    assert read_ubits(raw, mut br, 8u32)? == 0x9Au32
+    let bad_w: Result<u32, SwfError> = try read_ubits(raw, mut br, 33u32)
+    assert bad_w is .Err(.InvalidBitWidth { bits: 33u32 })
+}
+
+test "color_rgb_rgba_argb_and_fixed_edge_values" {
+    let raw: [u8; 11] = [10u8, 20u8, 30u8, 1u8, 2u8, 3u8, 4u8, 0x80u8, 0xAAu8, 0xBBu8, 0xCCu8]
+    let (c_rgb, p1) = read_rgb_at(raw, 0u64, 11u64)?
+    let (c_rgba, p2) = read_rgba_at(raw, p1, 11u64)?
+    let (c_argb, p3) = read_argb_at(raw, p2, 11u64)?
+    assert c_rgb == Color.rgba(10u8, 20u8, 30u8, 255u8)
+    assert c_rgba == Color.rgba(1u8, 2u8, 3u8, 4u8)
+    assert c_argb == Color.rgba(0xAAu8, 0xBBu8, 0xCCu8, 0x80u8)
+    assert c_argb.to_argb_u32() == 0x80AA_BBCCu32
+    assert p3 == 11u64
+
+    assert Fixed8.from_f64(1000.0).raw == 32767i16
+    assert Fixed8.from_f64(-1000.0).raw == -32768i16
+    assert Fixed8.from_int(30i16).to_f64() == 30.0
+    assert Fixed16.from_int(12i32).to_f64() == 12.0
+    assert Fixed16.from_f64(100000.0).raw == 2147483647i32
+    assert Fixed16.from_f64(-100000.0).raw == -2147483648i32
+}
+
+test "zlib_stored_blocks_and_invalid_headers_and_corrupt_deflate" {
+    // Empty payload compresses to valid stored block and round-trips
+    let z_empty: Vec<u8> = zlib_compress([])
+    let d_empty: Vec<u8> = zlib_decompress(z_empty.view_of(), 64u64)?
+    assert d_empty.len() == 0u64
+
+    // Short 5-byte payload uses stored block fallback
+    let short_in: [u8; 5] = [1u8, 2u8, 3u8, 4u8, 5u8]
+    let z_short: Vec<u8> = zlib_compress(short_in)
+    let d_short: Vec<u8> = zlib_decompress(z_short.view_of(), 64u64)?
+    assert d_short.len() == 5u64 && d_short[4u64] == 5u8
+
+    // Bad CM != 8
+    let bad_cm: [u8; 8] = [0x79u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0xFFu8, 0xFFu8, 0x00u8]
+    assert (try zlib_decompress(bad_cm, 64u64)) is .Err(.InvalidZlibHeader)
+    // Bad CINFO > 7 (0x88)
+    let bad_cinfo: [u8; 8] = [0x88u8, 0x1Cu8, 0x01u8, 0x00u8, 0x00u8, 0xFFu8, 0xFFu8, 0x00u8]
+    assert (try zlib_decompress(bad_cinfo, 64u64)) is .Err(.InvalidZlibHeader)
+    // Bad FCHECK
+    let bad_fcheck: [u8; 8] = [0x78u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0xFFu8, 0xFFu8, 0x00u8]
+    assert (try zlib_decompress(bad_fcheck, 64u64)) is .Err(.InvalidZlibHeader)
+    // FDICT set (0x78, 0xBB -> 0x78BB % 31 == 0, bit 5 set)
+    let fdict: [u8; 8] = [0x78u8, 0xBBu8, 0x01u8, 0x00u8, 0x00u8, 0xFFu8, 0xFFu8, 0x00u8]
+    assert (try zlib_decompress(fdict, 64u64)) is .Err(.InvalidZlibHeader)
+    // Reserved DEFLATE btype = 3 (0b111 = 0x07)
+    let bad_btype: [u8; 7] = [0x78u8, 0x9Cu8, 0x07u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+    assert (try zlib_decompress(bad_btype, 64u64)) is .Err(.CorruptDeflateData)
+}
+
+test "raw_tag_iter_short_long_end_and_truncation" {
+    // Empty tag list `[0, 0]` (Ruffle `read_tag_list`)
+    let empty_tags: [u8; 2] = [0u8, 0u8]
+    let it0: RawTagIter = RawTagIter.from_slice(empty_tags)
+    assert it0.next(empty_tags)? is .None
+
+    // Single ShowFrame `[0x40, 0x00, 0x00, 0x00]`
+    let sf_tags: [u8; 4] = [0x40u8, 0x00u8, 0x00u8, 0x00u8]
+    let it1: RawTagIter = RawTagIter.from_slice(sf_tags)
+    let .Some(t1) = it1.next(sf_tags)? else { assert false; return }
+    assert t1.code == TAG_SHOW_FRAME && t1.data_len == 0u64 && !t1.is_long
+    assert it1.next(sf_tags)? is .None
+
+    // Extended long header carrying 3-byte SetBackgroundColor (common from Adobe Flash IDE)
+    let long_short: [u8; 11] = [
+        0x7Fu8, 0x02u8, // tag 9 (9<<6 = 0x240) | 0x3F = 0x027F
+        0x03u8, 0x00u8, 0x00u8, 0x00u8, // len = 3
+        0x11u8, 0x22u8, 0x33u8, // RGB
+        0x00u8, 0x00u8, // End
+    ]
+    let it2: RawTagIter = RawTagIter.from_slice(long_short)
+    let .Some(t2) = it2.next(long_short)? else { assert false; return }
+    assert t2.code == TAG_SET_BACKGROUND_COLOR && t2.is_long && t2.data_len == 3u64
+    assert parse_set_background_color(t2.payload(long_short))? == Color.rgb(0x11u8, 0x22u8, 0x33u8)
+
+    // Truncated payload must return Truncated error
+    let trunc_tag: [u8; 4] = [0x45u8, 0x02u8, 0xAAu8, 0xBBu8] // tag 9, len 5, only 2 bytes present
+    let it3: RawTagIter = RawTagIter.from_slice(trunc_tag)
+    assert (try it3.next(trunc_tag)) is .Err(.Truncated { needed: 5u64, available: 2u64 })
+}
+
+test "scaleform_gfx_cfx_signatures_and_limits" {
+    let w: SwfWriter = SwfWriter.new(.None, 10u8, Rectangle.from_pixels(0i32, 100i32, 0i32, 100i32), Fixed8.from_int(30i16), 1u16)?
+    w.tags.write_show_frame()?
+    w.tags.write_show_frame()?
+    let fws: Vec<u8> = w.finish()?
+
+    // Rewrite magic to Scaleform "GFX" (uncompressed)
+    let gfx: Vec<u8> = Vec.with_capacity_u8(fws.len())
+    gfx.push_bytes(fws.view_of())
+    gfx[0u64] = 0x47u8
+    gfx[1u64] = 0x46u8
+    gfx[2u64] = 0x58u8
+    assert is_swf_bytes(gfx.view_of())
+    let hdr: SwfHeader = parse_uncompressed_header(gfx.view_of())?
+    assert hdr.compression is .None && hdr.version == 10u8
+
+    // Enforce SwfLimits.max_tags
+    let lim: SwfLimits = SwfLimits.default_val()
+    lim.max_tags = 1u64
+    let r_lim: Result<SwfDocument, SwfError> = try parse_swf_with_limits(gfx.view_of(), lim)
+    assert r_lim is .Err(.LimitExceeded { limit: 1u64, actual: 2u64 })
+}
+
+test "protect_empty_and_define_sound_all_rates_and_edit_text_font_class" {
+    let w: SwfWriter = SwfWriter.new(.None, 19u8, Rectangle.zero(), Fixed8.one(), 1u16)?
+    w.tags.write_protect([])?
+    w.tags.write_define_sound(1u16, SoundFormat { compression: .Uncompressed, sample_rate: 5512u16, is_16_bit: false, is_stereo: false }, 100u32, [0u8, 1u8])?
+    w.tags.write_define_sound(2u16, SoundFormat { compression: .Adpcm, sample_rate: 11025u16, is_16_bit: true, is_stereo: false }, 200u32, [2u8])?
+    w.tags.write_define_sound(3u16, SoundFormat { compression: .Aac, sample_rate: 22050u16, is_16_bit: true, is_stereo: true }, 300u32, [3u8])?
+    // DefineBitsLossless Rgb15
+    w.tags.write_define_bits_lossless(1u8, 4u16, .Rgb15, 8u16, 8u16, [0x78u8, 0x9Cu8])?
+    // DefineFontInfo v1 with 8-bit codes
+    let c8: [u16; 3] = [65u16, 66u16, 67u16]
+    w.tags.write_define_font_info(1u8, 5u16, std.bytes.of_str("Arial").view_of(), 0x02u8, 0u8, c8)?
+    // DefineEditText with HAS_FONT_CLASS (SWF19 errata: height is present!)
+    w.tags.write_define_edit_text(
+        6u16,
+        Rectangle.from_pixels(0i32, 200i32, 0i32, 40i32),
+        EDIT_TEXT_HAS_FONT_CLASS | EDIT_TEXT_READ_ONLY,
+        0u16,
+        std.bytes.of_str("MyFontClass").view_of(),
+        320u16,
+        Color.black(),
+        0u16,
+        0u8, 0u16, 0u16, 0i16, 0i16,
+        std.bytes.of_str("tfVar").view_of(),
+        [],
+    )?
+    w.tags.write_show_frame()?
+    let bytes: Vec<u8> = w.finish()?
+
+    let doc: SwfDocument = parse_swf(bytes.view_of())?
+    assert doc.tags.len() == 8u64
+    match doc.tags.get_view(0u64) ?? { assert false; return } {
+        .Protect { password } => assert password is .None,
+        _ => assert false,
+    }
+    match doc.tags.get_view(1u64) ?? { assert false; return } {
+        .DefineSound { info, .. } => assert info.format.sample_rate == 5512u16 && info.format.compression == .Uncompressed,
+        _ => assert false,
+    }
+    match doc.tags.get_view(2u64) ?? { assert false; return } {
+        .DefineSound { info, .. } => assert info.format.sample_rate == 11025u16 && info.format.compression == .Adpcm,
+        _ => assert false,
+    }
+    match doc.tags.get_view(3u64) ?? { assert false; return } {
+        .DefineSound { info, .. } => assert info.format.sample_rate == 22050u16 && info.format.compression == .Aac,
+        _ => assert false,
+    }
+    match doc.tags.get_view(4u64) ?? { assert false; return } {
+        .DefineBitsLossless { info, .. } => assert info.format == .Rgb15,
+        _ => assert false,
+    }
+    match doc.tags.get_view(5u64) ?? { assert false; return } {
+        .DefineFontInfo { info, code_table, .. } => {
+            assert info.version == 1u8 && !info.has_wide_codes && code_table.len() == 3u64 && code_table[2u64] == 67u16
+        }
+        _ => assert false,
+    }
+    match doc.tags.get_view(6u64) ?? { assert false; return } {
+        .DefineEditText { info, font_class, variable_name, .. } => {
+            assert info.height == 320u16 && font_class.len() == 11u64 && variable_name.len() == 5u64
+        }
+        _ => assert false,
+    }
+}
+
+test "parse_errors_invalid_bitmap_sound_language_blend_filter" {
+    // Invalid BitmapFormat code 9
+    let bad_bmp: [u8; 7] = [1u8, 0u8, 9u8, 8u8, 0u8, 8u8, 0u8]
+    assert (try parse_define_bits_lossless(bad_bmp, 1u8)) is .Err(.InvalidBitmapFormat { format: 9u8 })
+    // Invalid AudioCompression code 9
+    let bad_snd: [u8; 7] = [1u8, 0u8, 0x90u8, 0u8, 0u8, 0u8, 0u8]
+    assert (try parse_define_sound(bad_snd)) is .Err(.InvalidSoundFormat)
+    // Invalid Language code 9 in DefineFontInfo2
+    let bad_fi2: [u8; 6] = [1u8, 0u8, 1u8, 0x41u8, 0u8, 9u8]
+    assert (try parse_define_font_info(bad_fi2, 2u8)) is .Err(.InvalidLanguage { code: 9u8 })
+    // Invalid BlendMode code 15
+    assert (try BlendMode.from_u8(15u8)) is .Err(.InvalidBlendMode { mode: 15u8 })
+    // BlendMode 0 and 1 both normalize to Normal
+    assert BlendMode.from_u8(0u8)? == .Normal
+    assert BlendMode.from_u8(1u8)? == .Normal
+    // Invalid FilterType code 9
+    let bad_flt: [u8; 2] = [9u8, 0u8]
+    assert (try parse_filter_at(bad_flt, 0u64, 2u64)) is .Err(.InvalidFilterType { filter_type: 9u8 })
+}

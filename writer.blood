@@ -1,0 +1,935 @@
+/// Canonical Adobe SWF (v1-v19) binary writer (`SwfWriter` & `TagBuffer`).
+///
+/// Emits valid `"FWS"` (uncompressed) and `"CWS"` (Zlib RFC 1950 compressed)
+/// SWF files with minimal-bit-width `RECT`/`MATRIX`/`CXFORM`/`ShapeRecord`
+/// bit-packing, automatic short (2B) / long (6B) `RECORDHEADER` framing,
+/// backpatched `uncompressed_len`, and canonical trailing `End` tag —
+/// 100% readable by upstream Ruffle `swf 0.5.0`.
+namespace swf_flash
+
+// ---------------------------------------------------------------------------
+// RecordHeader & Shape / PlaceObject Writers
+// ---------------------------------------------------------------------------
+
+/// Write a canonical SWF `RECORDHEADER` (short 2B if `len < 63`, long 6B otherwise).
+pub fn write_tag_header(mut out: Vec<u8>, tag_code: u16, length: u64) fails { SwfError } {
+    if tag_code > 0x03FFu16 || length > 0xFFFF_FFFFu64 {
+        fail .InvalidWriterInput
+    }
+    if length < 63u64 {
+        let hdr: u16 = (tag_code << 6u16) | length.to_u16()
+        push_u16_le(mut out, hdr)
+    } else {
+        let hdr: u16 = (tag_code << 6u16) | 0x3Fu16
+        push_u16_le(mut out, hdr)
+        push_u32_le(mut out, length.to_u32())
+    }
+}
+
+priv fn write_gradient_body(mut out: Vec<u8>, g: Gradient, shape_version: u8) fails { SwfError } {
+    if g.records.len() > 15u64 {
+        fail .InvalidWriterInput
+    }
+    write_matrix(mut out, g.matrix)?
+    let flags: u8 = (g.spread.to_u8() << 6u8)
+        | (g.interpolation.to_u8() << 4u8)
+        | g.records.len().to_u8()
+    out.push(flags)
+    let i: u64 = 0u64
+    while i < g.records.len() {
+        let r: GradientRecord = g.records[i]
+        out.push(r.ratio)
+        if shape_version >= 3u8 {
+            write_rgba(mut out, r.color)
+        } else {
+            write_rgb(mut out, r.color)
+        }
+        i += 1u64
+    }
+}
+
+priv fn write_fill_style_body(
+    mut out: Vec<u8>,
+    fs: FillStyle,
+    shape_version: u8,
+    swf_version: u8,
+) fails { SwfError } {
+    match fs {
+        .Color { color } => {
+            out.push(0x00u8)
+            if shape_version >= 3u8 {
+                write_rgba(mut out, color)
+            } else {
+                write_rgb(mut out, color)
+            }
+        }
+        .LinearGradient { gradient } => {
+            out.push(0x10u8)
+            write_gradient_body(mut out, gradient, shape_version)?
+        }
+        .RadialGradient { gradient } => {
+            out.push(0x12u8)
+            write_gradient_body(mut out, gradient, shape_version)?
+        }
+        .FocalGradient { gradient, focal_point } => {
+            out.push(0x13u8)
+            write_gradient_body(mut out, gradient, shape_version)?
+            push_i16_le(mut out, focal_point.raw)
+        }
+        .Bitmap { id, matrix, is_smoothed, is_repeating } => {
+            let sm: bool = is_smoothed || swf_version < 8u8
+            let code: u8 = if sm && is_repeating {
+                0x40u8
+            } else if sm && !is_repeating {
+                0x41u8
+            } else if !sm && is_repeating {
+                0x42u8
+            } else {
+                0x43u8
+            }
+            out.push(code)
+            push_u16_le(mut out, id)
+            write_matrix(mut out, matrix)?
+        }
+    }
+}
+
+priv fn write_line_style_body(
+    mut out: Vec<u8>,
+    ls: LineStyle,
+    shape_version: u8,
+    swf_version: u8,
+) fails { SwfError } {
+    push_u16_le(mut out, ls.width)
+    if shape_version >= 4u8 {
+        let has_fill: bool = !(ls.fill is .Color { .. })
+        let flags: u16 = if has_fill {
+            ls.flags | LINE_STYLE_HAS_FILL
+        } else {
+            ls.flags & (LINE_STYLE_HAS_FILL ^ 0xFFFFu16)
+        }
+        push_u16_le(mut out, flags)
+        if (flags & LINE_STYLE_JOIN_MASK) == LINE_STYLE_JOIN_MITER {
+            push_i16_le(mut out, ls.miter_limit.raw)
+        }
+        if has_fill {
+            write_fill_style_body(mut out, ls.fill, shape_version, swf_version)?
+        } else {
+            match ls.fill {
+                .Color { color } => write_rgba(mut out, color),
+                _ => fail .InvalidWriterInput,
+            }
+        }
+    } else {
+        match ls.fill {
+            .Color { color } => {
+                if shape_version >= 3u8 {
+                    write_rgba(mut out, color)
+                } else {
+                    write_rgb(mut out, color)
+                }
+            }
+            _ => fail .InvalidWriterInput,
+        }
+    }
+}
+
+priv fn write_shape_styles_body(
+    mut out: Vec<u8>,
+    styles: ShapeStyles,
+    shape_version: u8,
+    swf_version: u8,
+) -> (u8, u8) fails { SwfError } {
+    let fcount: u64 = styles.fill_styles.len()
+    if fcount > 65535u64 {
+        fail .InvalidWriterInput
+    }
+    if fcount >= 255u64 {
+        out.push(0xFFu8)
+        push_u16_le(mut out, fcount.to_u16())
+    } else {
+        out.push(fcount.to_u8())
+    }
+    let fi: u64 = 0u64
+    while fi < fcount {
+        let fv: view FillStyle = styles.fill_styles.get_view(fi) ?? { fail .InvalidWriterInput }
+        write_fill_style_body(mut out, fv, shape_version, swf_version)?
+        fi += 1u64
+    }
+
+    let lcount: u64 = styles.line_styles.len()
+    if lcount > 65535u64 {
+        fail .InvalidWriterInput
+    }
+    if lcount >= 255u64 {
+        out.push(0xFFu8)
+        push_u16_le(mut out, lcount.to_u16())
+    } else {
+        out.push(lcount.to_u8())
+    }
+    let li: u64 = 0u64
+    while li < lcount {
+        let lv: view LineStyle = styles.line_styles.get_view(li) ?? { fail .InvalidWriterInput }
+        write_line_style_body(mut out, lv, shape_version, swf_version)?
+        li += 1u64
+    }
+
+    let nf_bits: u32 = count_ubits(fcount.to_u32())
+    let nl_bits: u32 = count_ubits(lcount.to_u32())
+    if nf_bits > 15u32 || nl_bits > 15u32 {
+        fail .InvalidWriterInput
+    }
+    out.push(((nf_bits.to_u8()) << 4u8) | (nl_bits.to_u8() & 0x0Fu8))
+    (nf_bits.to_u8(), nl_bits.to_u8())
+}
+
+/// Configuration for writing a `PlaceObject` (v1), `PlaceObject2` (v2), or `PlaceObject3` (v3).
+pub struct PlaceObjectSpec {
+    pub version: u8
+    pub action: PlaceAction
+    pub depth: u16
+    pub matrix: Option<Matrix>
+    pub color_transform: Option<ColorTransform>
+    pub ratio: Option<u16>
+    pub name: Option<Vec<u8>>
+    pub clip_depth: Option<u16>
+    pub class_name: Option<Vec<u8>>
+    pub blend_mode: Option<BlendMode>
+    pub is_bitmap_cached: Option<bool>
+    pub is_visible: Option<bool>
+    pub background_color: Option<Color>
+    pub has_image: bool
+    pub filters: Vec<FilterSpec>
+}
+
+/// Specification for writing a `PlaceObject3` filter.
+@derive(Copy, Eq, Show)
+pub enum FilterSpec {
+    DropShadow {
+        pub color: Color
+        pub blur_x: Fixed16
+        pub blur_y: Fixed16
+        pub angle: Fixed16
+        pub distance: Fixed16
+        pub strength: Fixed8
+        pub flags: u8
+    }
+    Blur {
+        pub blur_x: Fixed16
+        pub blur_y: Fixed16
+        pub flags: u8
+    }
+    Glow {
+        pub color: Color
+        pub blur_x: Fixed16
+        pub blur_y: Fixed16
+        pub strength: Fixed8
+        pub flags: u8
+    }
+    Bevel {
+        pub highlight_color: Color
+        pub shadow_color: Color
+        pub blur_x: Fixed16
+        pub blur_y: Fixed16
+        pub angle: Fixed16
+        pub distance: Fixed16
+        pub strength: Fixed8
+        pub flags: u8
+    }
+}
+
+/// Construct a minimal `PlaceObject2` specification placing `character_id` at `depth`.
+pub fn PlaceObjectSpec.place2(character_id: u16, depth: u16) -> PlaceObjectSpec {
+    PlaceObjectSpec {
+        version: 2u8,
+        action: .Place { character_id },
+        depth,
+        matrix: .None,
+        color_transform: .None,
+        ratio: .None,
+        name: .None,
+        clip_depth: .None,
+        class_name: .None,
+        blend_mode: .None,
+        is_bitmap_cached: .None,
+        is_visible: .None,
+        background_color: .None,
+        has_image: false,
+        filters: Vec.new(),
+    }
+}
+
+priv fn write_filter_spec(mut out: Vec<u8>, f: FilterSpec) {
+    match f {
+        .DropShadow { color, blur_x, blur_y, angle, distance, strength, flags } => {
+            out.push(0u8)
+            write_rgba(mut out, color)
+            push_i32_le(mut out, blur_x.raw)
+            push_i32_le(mut out, blur_y.raw)
+            push_i32_le(mut out, angle.raw)
+            push_i32_le(mut out, distance.raw)
+            push_i16_le(mut out, strength.raw)
+            out.push(flags)
+        }
+        .Blur { blur_x, blur_y, flags } => {
+            out.push(1u8)
+            push_i32_le(mut out, blur_x.raw)
+            push_i32_le(mut out, blur_y.raw)
+            out.push(flags)
+        }
+        .Glow { color, blur_x, blur_y, strength, flags } => {
+            out.push(2u8)
+            write_rgba(mut out, color)
+            push_i32_le(mut out, blur_x.raw)
+            push_i32_le(mut out, blur_y.raw)
+            push_i16_le(mut out, strength.raw)
+            out.push(flags)
+        }
+        .Bevel { highlight_color, shadow_color, blur_x, blur_y, angle, distance, strength, flags } => {
+            out.push(3u8)
+            write_rgba(mut out, highlight_color)
+            write_rgba(mut out, shadow_color)
+            push_i32_le(mut out, blur_x.raw)
+            push_i32_le(mut out, blur_y.raw)
+            push_i32_le(mut out, angle.raw)
+            push_i32_le(mut out, distance.raw)
+            push_i16_le(mut out, strength.raw)
+            out.push(flags)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TagBuffer (reusable for root SWF timeline & nested DefineSprite sub-timelines)
+// ---------------------------------------------------------------------------
+
+/// Low-level SWF tag-stream builder (shared by `SwfWriter` and `DefineSprite`).
+pub struct TagBuffer {
+    pub version: u8
+    pub buf: Vec<u8>
+}
+
+pub fn TagBuffer.new(version: u8) -> TagBuffer {
+    TagBuffer { version, buf: Vec.new() }
+}
+
+/// Write a raw tag with automatic short/long `RECORDHEADER`.
+pub fn TagBuffer.write_raw_tag(mut tb: TagBuffer, tag_code: u16, payload: [u8]) fails { SwfError } {
+    write_tag_header(mut tb.buf, tag_code, payload.len())?
+    tb.buf.push_bytes(payload)
+}
+
+/// Write `ShowFrame` (Tag 1).
+pub fn TagBuffer.write_show_frame(mut tb: TagBuffer) fails { SwfError } {
+    write_tag_header(mut tb.buf, TAG_SHOW_FRAME, 0u64)?
+}
+
+/// Write `SetBackgroundColor` (Tag 9).
+pub fn TagBuffer.write_set_background_color(mut tb: TagBuffer, color: Color) fails { SwfError } {
+    write_tag_header(mut tb.buf, TAG_SET_BACKGROUND_COLOR, 3u64)?
+    write_rgb(mut tb.buf, color)
+}
+
+/// Write `FileAttributes` (Tag 69).
+pub fn TagBuffer.write_file_attributes(mut tb: TagBuffer, attrs: FileAttributes) fails { SwfError } {
+    write_tag_header(mut tb.buf, TAG_FILE_ATTRIBUTES, 4u64)?
+    push_u32_le(mut tb.buf, attrs.raw.to_u32())
+}
+
+/// Write `Metadata` (Tag 77).
+pub fn TagBuffer.write_metadata(mut tb: TagBuffer, xml: [u8]) fails { SwfError } {
+    write_tag_header(mut tb.buf, TAG_METADATA, xml.len() + 1u64)?
+    push_cstr_bytes(mut tb.buf, xml)
+}
+
+/// Write `Protect` (Tag 24). Pass empty slice for passwordless `Protect`.
+pub fn TagBuffer.write_protect(mut tb: TagBuffer, password_md5: [u8]) fails { SwfError } {
+    if password_md5.len() == 0u64 {
+        write_tag_header(mut tb.buf, TAG_PROTECT, 0u64)?
+    } else {
+        write_tag_header(mut tb.buf, TAG_PROTECT, password_md5.len() + 3u64)?
+        push_u16_le(mut tb.buf, 0u16)
+        push_cstr_bytes(mut tb.buf, password_md5)
+    }
+}
+
+/// Write `ScriptLimits` (Tag 65).
+pub fn TagBuffer.write_script_limits(mut tb: TagBuffer, max_recursion_depth: u16, timeout_in_seconds: u16) fails { SwfError } {
+    write_tag_header(mut tb.buf, TAG_SCRIPT_LIMITS, 4u64)?
+    push_u16_le(mut tb.buf, max_recursion_depth)
+    push_u16_le(mut tb.buf, timeout_in_seconds)
+}
+
+/// Write `SetTabIndex` (Tag 66).
+pub fn TagBuffer.write_set_tab_index(mut tb: TagBuffer, depth: u16, tab_index: u16) fails { SwfError } {
+    write_tag_header(mut tb.buf, TAG_SET_TAB_INDEX, 4u64)?
+    push_u16_le(mut tb.buf, depth)
+    push_u16_le(mut tb.buf, tab_index)
+}
+
+/// Write `FrameLabel` (Tag 43).
+pub fn TagBuffer.write_frame_label(mut tb: TagBuffer, label: [u8], is_anchor: bool) fails { SwfError } {
+    let len: u64 = label.len() + (if is_anchor { 2u64 } else { 1u64 })
+    write_tag_header(mut tb.buf, TAG_FRAME_LABEL, len)?
+    push_cstr_bytes(mut tb.buf, label)
+    if is_anchor {
+        tb.buf.push(1u8)
+    }
+}
+
+/// Write `ExportAssets` (Tag 56).
+pub fn TagBuffer.write_export_assets(mut tb: TagBuffer, entries: [IdNameEntry]) fails { SwfError } {
+    if entries.len() > 65535u64 {
+        fail .InvalidWriterInput
+    }
+    let body: Vec<u8> = Vec.new()
+    push_u16_le(mut body, entries.len().to_u16())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        push_u16_le(mut body, entries[i].id)
+        push_cstr_bytes(mut body, entries[i].name.view_of())
+        i += 1u64
+    }
+    tb.write_raw_tag(TAG_EXPORT_ASSETS, body.view_of())?
+}
+
+/// Write `SymbolClass` (Tag 76).
+pub fn TagBuffer.write_symbol_class(mut tb: TagBuffer, entries: [IdNameEntry]) fails { SwfError } {
+    if entries.len() > 65535u64 {
+        fail .InvalidWriterInput
+    }
+    let body: Vec<u8> = Vec.new()
+    push_u16_le(mut body, entries.len().to_u16())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        push_u16_le(mut body, entries[i].id)
+        push_cstr_bytes(mut body, entries[i].name.view_of())
+        i += 1u64
+    }
+    tb.write_raw_tag(TAG_SYMBOL_CLASS, body.view_of())?
+}
+
+/// Write `DefineSceneAndFrameLabelData` (Tag 86).
+pub fn TagBuffer.write_scene_and_frame_labels(
+    mut tb: TagBuffer,
+    scenes: [FrameLabelEntry],
+    frame_labels: [FrameLabelEntry],
+) fails { SwfError } {
+    let body: Vec<u8> = Vec.new()
+    write_encoded_u32(mut body, scenes.len().to_u32())
+    let i: u64 = 0u64
+    while i < scenes.len() {
+        write_encoded_u32(mut body, scenes[i].frame_num)
+        push_cstr_bytes(mut body, scenes[i].label.view_of())
+        i += 1u64
+    }
+    write_encoded_u32(mut body, frame_labels.len().to_u32())
+    let j: u64 = 0u64
+    while j < frame_labels.len() {
+        write_encoded_u32(mut body, frame_labels[j].frame_num)
+        push_cstr_bytes(mut body, frame_labels[j].label.view_of())
+        j += 1u64
+    }
+    tb.write_raw_tag(TAG_DEFINE_SCENE_AND_FRAME_LABEL_DATA, body.view_of())?
+}
+
+/// Write `RemoveObject` (Tag 5) or `RemoveObject2` (Tag 28).
+pub fn TagBuffer.write_remove_object(mut tb: TagBuffer, rm: RemoveObject) fails { SwfError } {
+    if rm.has_character_id {
+        write_tag_header(mut tb.buf, TAG_REMOVE_OBJECT, 4u64)?
+        push_u16_le(mut tb.buf, rm.character_id)
+        push_u16_le(mut tb.buf, rm.depth)
+    } else {
+        write_tag_header(mut tb.buf, TAG_REMOVE_OBJECT2, 2u64)?
+        push_u16_le(mut tb.buf, rm.depth)
+    }
+}
+
+/// Write `PlaceObject` (v1), `PlaceObject2` (v2), or `PlaceObject3` (v3).
+pub fn TagBuffer.write_place_object(mut tb: TagBuffer, spec: PlaceObjectSpec) fails { SwfError } {
+    let body: Vec<u8> = Vec.new()
+    if spec.version == 1u8 {
+        match spec.action {
+            .Place { character_id } => {
+                push_u16_le(mut body, character_id)
+            }
+            _ => fail .InvalidWriterInput,
+        }
+        push_u16_le(mut body, spec.depth)
+        let mat: Matrix = match spec.matrix {
+            .Some(m) => m,
+            .None => Matrix.identity(),
+        }
+        write_matrix(mut body, mat)?
+        if spec.color_transform is .Some(ct) {
+            write_color_transform(mut body, ct, false)?
+        }
+        tb.write_raw_tag(TAG_PLACE_OBJECT, body.view_of())?
+        return
+    }
+    if spec.version != 2u8 && spec.version != 3u8 {
+        fail .InvalidWriterInput
+    }
+
+    let flags: u16 = 0u16
+    match spec.action {
+        .Place { .. } => { flags = flags | PLACE_FLAG_HAS_CHARACTER }
+        .Modify => { flags = flags | PLACE_FLAG_MOVE }
+        .Replace { .. } => { flags = flags | PLACE_FLAG_MOVE | PLACE_FLAG_HAS_CHARACTER }
+        .None => {}
+    }
+    if spec.matrix is .Some(_) { flags = flags | PLACE_FLAG_HAS_MATRIX }
+    if spec.color_transform is .Some(_) { flags = flags | PLACE_FLAG_HAS_COLOR_TRANSFORM }
+    if spec.ratio is .Some(_) { flags = flags | PLACE_FLAG_HAS_RATIO }
+    if spec.name is .Some(_) { flags = flags | PLACE_FLAG_HAS_NAME }
+    if spec.clip_depth is .Some(_) { flags = flags | PLACE_FLAG_HAS_CLIP_DEPTH }
+
+    if spec.version >= 3u8 {
+        if spec.filters.len() > 0u64 { flags = flags | PLACE_FLAG_HAS_FILTER_LIST }
+        if spec.blend_mode is .Some(_) { flags = flags | PLACE_FLAG_HAS_BLEND_MODE }
+        if spec.is_bitmap_cached is .Some(_) { flags = flags | PLACE_FLAG_HAS_CACHE_AS_BITMAP }
+        if spec.class_name is .Some(_) { flags = flags | PLACE_FLAG_HAS_CLASS_NAME }
+        if spec.has_image { flags = flags | PLACE_FLAG_HAS_IMAGE }
+        if spec.is_visible is .Some(_) { flags = flags | PLACE_FLAG_HAS_VISIBLE }
+        if spec.background_color is .Some(_) { flags = flags | PLACE_FLAG_OPAQUE_BACKGROUND }
+        push_u16_le(mut body, flags)
+    } else {
+        body.push((flags & 0xFFu16).to_u8())
+    }
+
+    push_u16_le(mut body, spec.depth)
+
+    if spec.version >= 3u8 {
+        if spec.class_name is .Some(cn) {
+            push_cstr_bytes(mut body, cn.view_of())
+        }
+    }
+    match spec.action {
+        .Place { character_id } => push_u16_le(mut body, character_id),
+        .Replace { character_id } => push_u16_le(mut body, character_id),
+        _ => {}
+    }
+    if spec.matrix is .Some(m) {
+        write_matrix(mut body, m)?
+    }
+    if spec.color_transform is .Some(ct) {
+        write_color_transform(mut body, ct, true)?
+    }
+    if spec.ratio is .Some(r) {
+        push_u16_le(mut body, r)
+    }
+    if spec.name is .Some(nm) {
+        push_cstr_bytes(mut body, nm.view_of())
+    }
+    if spec.clip_depth is .Some(cd) {
+        push_u16_le(mut body, cd)
+    }
+    if spec.version >= 3u8 {
+        if spec.filters.len() > 0u64 {
+            if spec.filters.len() > 255u64 {
+                fail .InvalidWriterInput
+            }
+            body.push(spec.filters.len().to_u8())
+            let fi: u64 = 0u64
+            while fi < spec.filters.len() {
+                write_filter_spec(mut body, spec.filters[fi])
+                fi += 1u64
+            }
+        }
+        if spec.blend_mode is .Some(bm) {
+            body.push(bm.to_u8())
+        }
+        if spec.is_bitmap_cached is .Some(cb) {
+            body.push(if cb { 1u8 } else { 0u8 })
+        }
+        if spec.is_visible is .Some(vis) {
+            body.push(if vis { 1u8 } else { 0u8 })
+        }
+        if spec.background_color is .Some(bg) {
+            write_rgba(mut body, bg)
+        }
+    }
+
+    let tag_code: u16 = if spec.version == 2u8 { TAG_PLACE_OBJECT2 } else { TAG_PLACE_OBJECT3 }
+    tb.write_raw_tag(tag_code, body.view_of())?
+}
+
+/// Write `DefineShape` (1), `DefineShape2` (2), `DefineShape3` (3), or `DefineShape4` (4).
+pub fn TagBuffer.write_define_shape(mut tb: TagBuffer, shape: Shape) fails { SwfError } {
+    let tag_code: u16 = match shape.version {
+        1u8 => TAG_DEFINE_SHAPE,
+        2u8 => TAG_DEFINE_SHAPE2,
+        3u8 => TAG_DEFINE_SHAPE3,
+        4u8 => TAG_DEFINE_SHAPE4,
+        _ => fail .InvalidWriterInput,
+    }
+    let body: Vec<u8> = Vec.new()
+    push_u16_le(mut body, shape.id)
+    write_rectangle(mut body, shape.shape_bounds)?
+    if shape.version >= 4u8 {
+        write_rectangle(mut body, shape.edge_bounds)?
+        body.push(shape.flags & 0x07u8)
+    }
+    let (nf, nl) = write_shape_styles_body(mut body, shape.styles, shape.version, tb.version)?
+    let num_fill_bits: u32 = nf.to_u32()
+    let num_line_bits: u32 = nl.to_u32()
+
+    let bw: BitWriter = BitWriter.new()
+    let i: u64 = 0u64
+    while i < shape.records.len() {
+        let rec: view ShapeRecord = shape.records.get_view(i) ?? { fail .InvalidWriterInput }
+        match rec {
+            .StraightEdge { dx, dy } => {
+                bw_write_ubits(mut body, mut bw, 2u32, 3u32)?
+                let nb: u32 = max_u32(max_u32(count_sbits(dx), count_sbits(dy)), 2u32)
+                if nb > 17u32 {
+                    fail .InvalidWriterInput
+                }
+                bw_write_ubits(mut body, mut bw, 4u32, nb - 2u32)?
+                let axis_aligned: bool = dx == 0i32 || dy == 0i32
+                bw_write_bool(mut body, mut bw, !axis_aligned)
+                if axis_aligned {
+                    let vert: bool = dx == 0i32
+                    bw_write_bool(mut body, mut bw, vert)
+                    if vert {
+                        bw_write_sbits(mut body, mut bw, nb, dy)?
+                    } else {
+                        bw_write_sbits(mut body, mut bw, nb, dx)?
+                    }
+                } else {
+                    bw_write_sbits(mut body, mut bw, nb, dx)?
+                    bw_write_sbits(mut body, mut bw, nb, dy)?
+                }
+            }
+            .CurvedEdge { control_dx, control_dy, anchor_dx, anchor_dy } => {
+                bw_write_ubits(mut body, mut bw, 2u32, 2u32)?
+                let nb: u32 = max_u32(
+                    max_u32(count_sbits(control_dx), count_sbits(control_dy)),
+                    max_u32(max_u32(count_sbits(anchor_dx), count_sbits(anchor_dy)), 2u32),
+                )
+                if nb > 17u32 {
+                    fail .InvalidWriterInput
+                }
+                bw_write_ubits(mut body, mut bw, 4u32, nb - 2u32)?
+                bw_write_sbits(mut body, mut bw, nb, control_dx)?
+                bw_write_sbits(mut body, mut bw, nb, control_dy)?
+                bw_write_sbits(mut body, mut bw, nb, anchor_dx)?
+                bw_write_sbits(mut body, mut bw, nb, anchor_dy)?
+            }
+            .StyleChange { data } => {
+                bw_write_bool(mut body, mut bw, false)
+                let flags: u32 = (if data.move_to is .Some(_) { 0x01u32 } else { 0u32 })
+                    | (if data.fill_style_0 is .Some(_) { 0x02u32 } else { 0u32 })
+                    | (if data.fill_style_1 is .Some(_) { 0x04u32 } else { 0u32 })
+                    | (if data.line_style is .Some(_) { 0x08u32 } else { 0u32 })
+                    | (if data.new_styles is .Some(_) { 0x10u32 } else { 0u32 })
+                bw_write_ubits(mut body, mut bw, 5u32, flags)?
+                if data.move_to is .Some(pt) {
+                    let mb: u32 = max_u32(count_sbits(pt.x), count_sbits(pt.y))
+                    if mb > 31u32 {
+                        fail .InvalidWriterInput
+                    }
+                    bw_write_ubits(mut body, mut bw, 5u32, mb)?
+                    bw_write_sbits(mut body, mut bw, mb, pt.x)?
+                    bw_write_sbits(mut body, mut bw, mb, pt.y)?
+                }
+                if data.fill_style_0 is .Some(f0) {
+                    bw_write_ubits(mut body, mut bw, num_fill_bits, f0)?
+                }
+                if data.fill_style_1 is .Some(f1) {
+                    bw_write_ubits(mut body, mut bw, num_fill_bits, f1)?
+                }
+                if data.line_style is .Some(ls) {
+                    bw_write_ubits(mut body, mut bw, num_line_bits, ls)?
+                }
+                if data.new_styles is .Some(ns) {
+                    bw_flush_byte(mut body, mut bw)
+                    let (nnf, nnl) = write_shape_styles_body(mut body, ns, shape.version, tb.version)?
+                    num_fill_bits = nnf.to_u32()
+                    num_line_bits = nnl.to_u32()
+                }
+            }
+        }
+        i += 1u64
+    }
+    // EndShapeRecord (6 zero bits) + byte flush
+    bw_write_ubits(mut body, mut bw, 6u32, 0u32)?
+    bw_flush_byte(mut body, mut bw)
+    tb.write_raw_tag(tag_code, body.view_of())?
+}
+
+/// Write `DefineSprite` (Tag 39) wrapping a child `TagBuffer` (automatically appends `End`).
+pub fn TagBuffer.write_define_sprite(
+    mut tb: TagBuffer,
+    id: u16,
+    num_frames: u16,
+    sub_tags: TagBuffer,
+) fails { SwfError } {
+    let body: Vec<u8> = Vec.with_capacity_u8(6u64 + sub_tags.buf.len())
+    push_u16_le(mut body, id)
+    push_u16_le(mut body, num_frames)
+    body.push_bytes(sub_tags.buf.view_of())
+    write_tag_header(mut body, TAG_END, 0u64)?
+    tb.write_raw_tag(TAG_DEFINE_SPRITE, body.view_of())?
+}
+
+/// Write `DoAction` (Tag 12).
+pub fn TagBuffer.write_do_action(mut tb: TagBuffer, action_data: [u8]) fails { SwfError } {
+    tb.write_raw_tag(TAG_DO_ACTION, action_data)?
+}
+
+/// Write `DoInitAction` (Tag 59).
+pub fn TagBuffer.write_do_init_action(mut tb: TagBuffer, id: u16, action_data: [u8]) fails { SwfError } {
+    write_tag_header(mut tb.buf, TAG_DO_INIT_ACTION, 2u64 + action_data.len())?
+    push_u16_le(mut tb.buf, id)
+    tb.buf.push_bytes(action_data)
+}
+
+/// Write `DoABC` (Tag 72).
+pub fn TagBuffer.write_do_abc(mut tb: TagBuffer, data: [u8]) fails { SwfError } {
+    tb.write_raw_tag(TAG_DO_ABC, data)?
+}
+
+/// Write `DoABC2` (Tag 82).
+pub fn TagBuffer.write_do_abc2(mut tb: TagBuffer, flags: u32, name: [u8], data: [u8]) fails { SwfError } {
+    let len: u64 = 4u64 + name.len() + 1u64 + data.len()
+    write_tag_header(mut tb.buf, TAG_DO_ABC2, len)?
+    push_u32_le(mut tb.buf, flags)
+    push_cstr_bytes(mut tb.buf, name)
+    tb.buf.push_bytes(data)
+}
+
+/// Write `DefineBits` (Tag 6).
+pub fn TagBuffer.write_define_bits(mut tb: TagBuffer, id: u16, jpeg_data: [u8]) fails { SwfError } {
+    write_tag_header(mut tb.buf, TAG_DEFINE_BITS, 2u64 + jpeg_data.len())?
+    push_u16_le(mut tb.buf, id)
+    tb.buf.push_bytes(jpeg_data)
+}
+
+/// Write `DefineBitsLossless` (v1, Tag 20) or `DefineBitsLossless2` (v2, Tag 36).
+pub fn TagBuffer.write_define_bits_lossless(
+    mut tb: TagBuffer,
+    version: u8,
+    id: u16,
+    format: BitmapFormat,
+    width: u16,
+    height: u16,
+    data: [u8],
+) fails { SwfError } {
+    let tag_code: u16 = if version == 1u8 { TAG_DEFINE_BITS_LOSSLESS } else { TAG_DEFINE_BITS_LOSSLESS2 }
+    let extra: u64 = if format is .ColorMap8 { .. } { 1u64 } else { 0u64 }
+    write_tag_header(mut tb.buf, tag_code, 7u64 + extra + data.len())?
+    push_u16_le(mut tb.buf, id)
+    match format {
+        .ColorMap8 { num_colors } => {
+            tb.buf.push(3u8)
+            push_u16_le(mut tb.buf, width)
+            push_u16_le(mut tb.buf, height)
+            tb.buf.push(num_colors)
+        }
+        .Rgb15 => {
+            tb.buf.push(4u8)
+            push_u16_le(mut tb.buf, width)
+            push_u16_le(mut tb.buf, height)
+        }
+        .Rgb32 => {
+            tb.buf.push(5u8)
+            push_u16_le(mut tb.buf, width)
+            push_u16_le(mut tb.buf, height)
+        }
+    }
+    tb.buf.push_bytes(data)
+}
+
+/// Write `DefineSound` (Tag 14).
+pub fn TagBuffer.write_define_sound(
+    mut tb: TagBuffer,
+    id: u16,
+    format: SoundFormat,
+    num_samples: u32,
+    data: [u8],
+) fails { SwfError } {
+    let rate_bits: u8 = match format.sample_rate {
+        5512u16 => 0u8,
+        11025u16 => 1u8,
+        22050u16 => 2u8,
+        44100u16 => 3u8,
+        _ => fail .InvalidWriterInput,
+    }
+    let flags: u8 = (format.compression.to_u8() << 4u8)
+        | (rate_bits << 2u8)
+        | (if format.is_16_bit { 0x02u8 } else { 0u8 })
+        | (if format.is_stereo { 0x01u8 } else { 0u8 })
+    write_tag_header(mut tb.buf, TAG_DEFINE_SOUND, 7u64 + data.len())?
+    push_u16_le(mut tb.buf, id)
+    tb.buf.push(flags)
+    push_u32_le(mut tb.buf, num_samples)
+    tb.buf.push_bytes(data)
+}
+
+/// Write `DefineFontInfo` (v1, Tag 13) or `DefineFontInfo2` (v2, Tag 62).
+pub fn TagBuffer.write_define_font_info(
+    mut tb: TagBuffer,
+    version: u8,
+    id: u16,
+    name: [u8],
+    flags: u8,
+    language: u8,
+    code_table: [u16],
+) fails { SwfError } {
+    if name.len() > 255u64 {
+        fail .InvalidWriterInput
+    }
+    let wide: bool = (flags & 0x01u8) != 0u8
+    let tag_code: u16 = if version == 1u8 { TAG_DEFINE_FONT_INFO } else { TAG_DEFINE_FONT_INFO2 }
+    let table_bytes: u64 = if wide { code_table.len() * 2u64 } else { code_table.len() }
+    let lang_bytes: u64 = if version >= 2u8 { 1u64 } else { 0u64 }
+    write_tag_header(mut tb.buf, tag_code, 4u64 + name.len() + lang_bytes + table_bytes)?
+    push_u16_le(mut tb.buf, id)
+    tb.buf.push(name.len().to_u8())
+    tb.buf.push_bytes(name)
+    tb.buf.push(flags & 0x3Fu8)
+    if version >= 2u8 {
+        tb.buf.push(language)
+    }
+    let i: u64 = 0u64
+    while i < code_table.len() {
+        if wide {
+            push_u16_le(mut tb.buf, code_table[i])
+        } else {
+            if code_table[i] > 255u16 {
+                fail .InvalidWriterInput
+            }
+            tb.buf.push(code_table[i].to_u8())
+        }
+        i += 1u64
+    }
+}
+
+/// Write `DefineEditText` (Tag 37).
+pub fn TagBuffer.write_define_edit_text(
+    mut tb: TagBuffer,
+    id: u16,
+    bounds: Rectangle,
+    flags: u16,
+    font_id: u16,
+    font_class: [u8],
+    height: u16,
+    color: Color,
+    max_length: u16,
+    align: u8,
+    left_margin: u16,
+    right_margin: u16,
+    indent: i16,
+    leading: i16,
+    variable_name: [u8],
+    initial_text: [u8],
+) fails { SwfError } {
+    let body: Vec<u8> = Vec.new()
+    push_u16_le(mut body, id)
+    write_rectangle(mut body, bounds)?
+    push_u16_le(mut body, flags)
+    if (flags & EDIT_TEXT_HAS_FONT) != 0u16 {
+        push_u16_le(mut body, font_id)
+    }
+    if (flags & EDIT_TEXT_HAS_FONT_CLASS) != 0u16 {
+        push_cstr_bytes(mut body, font_class)
+    }
+    if (flags & (EDIT_TEXT_HAS_FONT | EDIT_TEXT_HAS_FONT_CLASS)) != 0u16 {
+        push_u16_le(mut body, height)
+    }
+    if (flags & EDIT_TEXT_HAS_TEXT_COLOR) != 0u16 {
+        write_rgba(mut body, color)
+    }
+    if (flags & EDIT_TEXT_HAS_MAX_LENGTH) != 0u16 {
+        push_u16_le(mut body, max_length)
+    }
+    if (flags & EDIT_TEXT_HAS_LAYOUT) != 0u16 {
+        body.push(align)
+        push_u16_le(mut body, left_margin)
+        push_u16_le(mut body, right_margin)
+        push_i16_le(mut body, indent)
+        push_i16_le(mut body, leading)
+    }
+    push_cstr_bytes(mut body, variable_name)
+    if (flags & EDIT_TEXT_HAS_TEXT) != 0u16 {
+        push_cstr_bytes(mut body, initial_text)
+    }
+    tb.write_raw_tag(TAG_DEFINE_EDIT_TEXT, body.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// Canonical SwfWriter (`FWS` & `CWS`)
+// ---------------------------------------------------------------------------
+
+/// Top-level SWF file writer emitting canonical `"FWS"` (uncompressed) or `"CWS"` (Zlib) streams.
+pub struct SwfWriter {
+    pub compression: Compression
+    pub version: u8
+    pub stage_size: Rectangle
+    pub frame_rate: Fixed8
+    pub num_frames: u16
+    pub tags: TagBuffer
+}
+
+/// Create a new `SwfWriter` for the given SWF header parameters.
+pub fn SwfWriter.new(
+    compression: Compression,
+    version: u8,
+    stage_size: Rectangle,
+    frame_rate: Fixed8,
+    num_frames: u16,
+) -> SwfWriter fails { SwfError } {
+    if version == 0u8 {
+        fail .InvalidVersion
+    }
+    if compression is .Lzma {
+        fail .UnsupportedCompression
+    }
+    SwfWriter {
+        compression,
+        version,
+        stage_size,
+        frame_rate,
+        num_frames,
+        tags: TagBuffer.new(version),
+    }
+}
+
+/// Finalize the SWF file: writes `RECT` + `FrameRate` + `FrameCount` + tags + `End`,
+/// backpatches `uncompressed_len`, and compresses with pure-Blood Zlib when `Compression.Zlib`.
+pub fn SwfWriter.finish(move w: SwfWriter) -> Vec<u8> fails { SwfError } {
+    let body: Vec<u8> = Vec.with_capacity_u8(32u64 + w.tags.buf.len())
+    write_rectangle(mut body, w.stage_size)?
+    push_i16_le(mut body, w.frame_rate.raw)
+    push_u16_le(mut body, w.num_frames)
+    body.push_bytes(w.tags.buf.view_of())
+    write_tag_header(mut body, TAG_END, 0u64)?
+
+    let total_len: u64 = 8u64 + body.len()
+    if total_len > 0xFFFF_FFFFu64 {
+        fail .InvalidWriterInput
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(if w.compression is .None { total_len } else { total_len / 2u64 + 64u64 })
+    match w.compression {
+        .None => {
+            out.push(0x46u8) // 'F'
+            out.push(0x57u8) // 'W'
+            out.push(0x53u8) // 'S'
+            out.push(w.version)
+            push_u32_le(mut out, total_len.to_u32())
+            out.push_bytes(body.view_of())
+        }
+        .Zlib => {
+            out.push(0x43u8) // 'C'
+            out.push(0x57u8) // 'W'
+            out.push(0x53u8) // 'S'
+            out.push(w.version)
+            push_u32_le(mut out, total_len.to_u32())
+            let compressed: Vec<u8> = zlib_compress(body.view_of())
+            out.push_bytes(compressed.view_of())
+        }
+        .Lzma => fail .UnsupportedCompression,
+    }
+    out
+}

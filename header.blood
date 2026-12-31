@@ -1,0 +1,364 @@
+/// SWF v1-v19 container header parser & decompressor (`FWS`, `CWS`, `ZWS`).
+///
+/// - `"FWS"` / `"GFX"` (uncompressed): zero-copy, zero-allocation fast path via
+///   `parse_uncompressed_header` and `parse_uncompressed_header_ext`.
+/// - `"CWS"` / `"CFX"` (Zlib RFC 1950): 100% pure-Blood DEFLATE + Adler-32
+///   decompression with strict `SwfLimits` anti-zip-bomb caps.
+/// - `"ZWS"` (LZMA): prefix, compressed length, and 5-byte LZMA properties parsed
+///   and limit-checked (`parse_zws_header_info`), returning `SwfError.UnsupportedCompression`
+///   from `decompress_swf`.
+namespace swf_flash
+
+/// SWF container compression format from the 3-byte file signature.
+@derive(Copy, Eq, Show)
+pub enum Compression {
+    /// Uncompressed (`"FWS"` or Scaleform `"GFX"`).
+    None
+    /// Zlib RFC 1950 (`"CWS"` or Scaleform `"CFX"`, SWF v6+).
+    Zlib
+    /// LZMA with Flash mangled header (`"ZWS"`, SWF v13+).
+    Lzma
+}
+
+/// First 8 bytes of any SWF file (`magic[3]`, `version: u8`, `uncompressed_len: u32 LE`).
+@derive(Copy, Eq, Show)
+pub struct SwfPrefix {
+    pub compression: Compression
+    pub version: u8
+    pub uncompressed_len: u32
+}
+
+/// Parsed SWF `"ZWS"` LZMA header details (bytes `0..17`).
+@derive(Copy, Eq, Show)
+pub struct ZwsHeaderInfo {
+    pub version: u8
+    pub uncompressed_len: u32
+    pub compressed_len: u32
+    pub lzma_props: [u8; 5]
+    pub payload_offset: u64
+}
+
+/// Parsed SWF header (stage bounds, 8.8 frame rate, frame count, and tag stream range).
+@derive(Copy, Eq, Show)
+pub struct SwfHeader {
+    pub compression: Compression
+    pub version: u8
+    pub uncompressed_len: u32
+    pub stage_size: Rectangle
+    pub frame_rate: Fixed8
+    pub num_frames: u16
+    /// Byte offset inside the uncompressed buffer where the tag stream begins.
+    pub tags_offset: u64
+    /// Exclusive byte end of the tag stream inside the uncompressed buffer.
+    pub tags_end: u64
+}
+
+/// `FileAttributes` (Tag 69) bit flags (SWF v8+).
+@derive(Copy, Eq, Show)
+pub struct FileAttributes {
+    pub raw: u8
+}
+
+/// Bit flag constants for `FileAttributes`.
+pub const FILE_ATTR_USE_NETWORK_SANDBOX: u8 = 0x01u8
+pub const FILE_ATTR_IS_ACTION_SCRIPT_3: u8 = 0x08u8
+pub const FILE_ATTR_HAS_METADATA: u8 = 0x10u8
+pub const FILE_ATTR_USE_GPU: u8 = 0x20u8
+pub const FILE_ATTR_USE_DIRECT_BLIT: u8 = 0x40u8
+
+/// Empty `FileAttributes` (default for SWF v1..v7).
+@inline(always)
+pub fn FileAttributes.empty() -> FileAttributes {
+    FileAttributes { raw: 0u8 }
+}
+
+/// Construct `FileAttributes` from raw bit flags (masks to valid SWF19 bits `0x79`).
+@inline(always)
+pub fn FileAttributes.from_bits_truncate(bits: u8) -> FileAttributes {
+    FileAttributes { raw: bits & 0x79u8 }
+}
+
+@inline(always)
+pub fn FileAttributes.use_direct_blit(fa: FileAttributes) -> bool {
+    (fa.raw & FILE_ATTR_USE_DIRECT_BLIT) != 0u8
+}
+
+@inline(always)
+pub fn FileAttributes.use_gpu(fa: FileAttributes) -> bool {
+    (fa.raw & FILE_ATTR_USE_GPU) != 0u8
+}
+
+@inline(always)
+pub fn FileAttributes.has_metadata(fa: FileAttributes) -> bool {
+    (fa.raw & FILE_ATTR_HAS_METADATA) != 0u8
+}
+
+@inline(always)
+pub fn FileAttributes.is_action_script_3(fa: FileAttributes) -> bool {
+    (fa.raw & FILE_ATTR_IS_ACTION_SCRIPT_3) != 0u8
+}
+
+@inline(always)
+pub fn FileAttributes.use_network_sandbox(fa: FileAttributes) -> bool {
+    (fa.raw & FILE_ATTR_USE_NETWORK_SANDBOX) != 0u8
+}
+
+/// Extended SWF header including peeked `FileAttributes` and `SetBackgroundColor` tags
+/// (matching Ruffle's `HeaderExt`).
+@derive(Copy, Eq, Show)
+pub struct SwfHeaderExt {
+    pub header: SwfHeader
+    pub file_attributes: FileAttributes
+    pub has_background_color: bool
+    pub background_color: Color
+}
+
+/// Owned decompressed SWF body (`data` holds only the tag stream starting at offset `0`,
+/// matching Ruffle's `SwfBuf`).
+pub struct SwfBuffer {
+    pub header: SwfHeaderExt
+    pub data: Vec<u8>
+}
+
+/// Fast zero-alloc check whether `data` starts with a recognized SWF signature and valid version.
+pub fn is_swf_bytes(data: [u8]) -> bool {
+    if data.len() < 8u64 {
+        return false
+    }
+    let b0: u8 = data[0u64]
+    let b1: u8 = data[1u64]
+    let b2: u8 = data[2u64]
+    let v: u8 = data[3u64]
+    if v == 0u8 {
+        return false
+    }
+    let is_fws: bool = b0 == 0x46u8 && b1 == 0x57u8 && b2 == 0x53u8
+    let is_cws: bool = b0 == 0x43u8 && b1 == 0x57u8 && b2 == 0x53u8
+    let is_zws: bool = b0 == 0x5Au8 && b1 == 0x57u8 && b2 == 0x53u8
+    let is_gfx: bool = b0 == 0x47u8 && b1 == 0x46u8 && b2 == 0x58u8
+    let is_cfx: bool = b0 == 0x43u8 && b1 == 0x46u8 && b2 == 0x58u8
+    is_fws || is_cws || is_zws || is_gfx || is_cfx
+}
+
+/// Parse the 8-byte SWF prefix (`magic`, `version`, `uncompressed_len`) with 0 allocations.
+pub fn parse_prefix(data: [u8]) -> SwfPrefix fails { SwfError } {
+    ensure_avail(0u64, data.len(), 8u64)?
+    let b0: u8 = data[0u64]
+    let b1: u8 = data[1u64]
+    let b2: u8 = data[2u64]
+    let compression: Compression = if (b0 == 0x46u8 && b1 == 0x57u8 && b2 == 0x53u8)
+        || (b0 == 0x47u8 && b1 == 0x46u8 && b2 == 0x58u8)
+    {
+        .None
+    } else if (b0 == 0x43u8 && b1 == 0x57u8 && b2 == 0x53u8)
+        || (b0 == 0x43u8 && b1 == 0x46u8 && b2 == 0x58u8)
+    {
+        .Zlib
+    } else if b0 == 0x5Au8 && b1 == 0x57u8 && b2 == 0x53u8 {
+        .Lzma
+    } else {
+        fail .InvalidMagic
+    }
+    let version: u8 = data[3u64]
+    if version == 0u8 {
+        fail .InvalidVersion
+    }
+    let (uncompressed_len, _) = read_u32_le_at(data, 4u64, data.len())?
+    if uncompressed_len < 8u32 {
+        fail .InvalidLength { declared: uncompressed_len, actual: data.len() }
+    }
+    SwfPrefix { compression, version, uncompressed_len }
+}
+
+/// Parse the 17-byte header of an LZMA-compressed (`"ZWS"`) SWF and check `SwfLimits`.
+pub fn parse_zws_header_info(data: [u8], limits: SwfLimits) -> ZwsHeaderInfo fails { SwfError } {
+    let prefix: SwfPrefix = parse_prefix(data)?
+    if !(prefix.compression is .Lzma) {
+        fail .InvalidMagic
+    }
+    if prefix.uncompressed_len.to_u64() > limits.max_uncompressed_bytes {
+        fail .LimitExceeded {
+            limit: limits.max_uncompressed_bytes,
+            actual: prefix.uncompressed_len.to_u64(),
+        }
+    }
+    ensure_avail(8u64, data.len(), 9u64)?
+    let (compressed_len, _) = read_u32_le_at(data, 8u64, data.len())?
+    let props: [u8; 5] = [data[12u64], data[13u64], data[14u64], data[15u64], data[16u64]]
+    ZwsHeaderInfo {
+        version: prefix.version,
+        uncompressed_len: prefix.uncompressed_len,
+        compressed_len,
+        lzma_props: props,
+        payload_offset: 17u64,
+    }
+}
+
+/// Parse the post-prefix SWF body header (`stage_size: RECT`, `frame_rate: Fixed8`, `num_frames: u16`)
+/// starting at `body_start` within `body_end`. Zero heap allocations.
+priv fn parse_body_header(
+    data: [u8],
+    prefix: SwfPrefix,
+    body_start: u64,
+    body_end: u64,
+) -> SwfHeader fails { SwfError } {
+    let (stage_size, p1) = read_rectangle_at(data, body_start, body_end)?
+    let (fr_raw, p2) = read_i16_le_at(data, p1, body_end)?
+    let (num_frames, p3) = read_u16_le_at(data, p2, body_end)?
+    SwfHeader {
+        compression: prefix.compression,
+        version: prefix.version,
+        uncompressed_len: prefix.uncompressed_len,
+        stage_size,
+        frame_rate: Fixed8.from_bits(fr_raw),
+        num_frames,
+        tags_offset: p3,
+        tags_end: body_end,
+    }
+}
+
+/// Peek the first tags of an uncompressed tag stream for `FileAttributes` (Tag 69) and
+/// `SetBackgroundColor` (Tag 9), matching Ruffle `decompress_swf` semantics with 0 allocations.
+priv fn peek_header_ext(data: [u8], hdr: SwfHeader) -> SwfHeaderExt {
+    let it: RawTagIter = RawTagIter.new(hdr.tags_offset, hdr.tags_end)
+    let fa: FileAttributes = FileAttributes.empty()
+    let has_bg: bool = false
+    let bg: Color = Color.black()
+
+    let r0: Result<Option<RawTag>, SwfError> = try it.next(data)
+    let cur: Option<RawTag> = match r0 {
+        .Ok(opt) => opt,
+        .Err(_) => .None,
+    }
+    if cur is .Some(t0) {
+        if t0.code == TAG_FILE_ATTRIBUTES {
+            let rfa: Result<FileAttributes, SwfError> = try parse_file_attributes(t0.payload(data))
+            if rfa is .Ok(attrs) {
+                fa = attrs
+                let r1: Result<Option<RawTag>, SwfError> = try it.next(data)
+                cur = match r1 {
+                    .Ok(opt) => opt,
+                    .Err(_) => .None,
+                }
+            }
+        }
+    }
+    let step: u64 = 0u64
+    while step < 2u64 {
+        let .Some(t) = cur else { break }
+        if t.code == TAG_SET_BACKGROUND_COLOR {
+            let rbg: Result<Color, SwfError> = try parse_set_background_color(t.payload(data))
+            if rbg is .Ok(c) {
+                has_bg = true
+                bg = c
+                break
+            }
+        }
+        let rn: Result<Option<RawTag>, SwfError> = try it.next(data)
+        cur = match rn {
+            .Ok(opt) => opt,
+            .Err(_) => .None,
+        }
+        step += 1u64
+    }
+    SwfHeaderExt {
+        header: hdr,
+        file_attributes: fa,
+        has_background_color: has_bg,
+        background_color: bg,
+    }
+}
+
+/// Fast zero-copy, zero-allocation header parser for uncompressed (`"FWS"` / `"GFX"`) SWF slices.
+///
+/// Fails with `UnsupportedCompression` if the input is `"CWS"` or `"ZWS"`.
+pub fn parse_uncompressed_header(data: [u8]) -> SwfHeader fails { SwfError } {
+    let prefix: SwfPrefix = parse_prefix(data)?
+    if !(prefix.compression is .None) {
+        fail .UnsupportedCompression
+    }
+    let declared_end: u64 = prefix.uncompressed_len.to_u64()
+    let body_end: u64 = if declared_end < data.len() { declared_end } else { data.len() }
+    parse_body_header(data, prefix, 8u64, body_end)?
+}
+
+/// Fast zero-copy, zero-allocation extended header parser for uncompressed (`"FWS"` / `"GFX"`) SWF slices.
+pub fn parse_uncompressed_header_ext(data: [u8]) -> SwfHeaderExt fails { SwfError } {
+    let hdr: SwfHeader = parse_uncompressed_header(data)?
+    peek_header_ext(data, hdr)
+}
+
+/// Decompress any `"FWS"` or `"CWS"` SWF stream into an owned `SwfBuffer` using default `SwfLimits`.
+pub fn decompress_swf(data: [u8]) -> SwfBuffer fails { SwfError } {
+    decompress_swf_with_limits(data, SwfLimits.default_val())?
+}
+
+/// Decompress an SWF stream into an owned `SwfBuffer`, enforcing `SwfLimits` before allocating.
+pub fn decompress_swf_with_limits(data: [u8], limits: SwfLimits) -> SwfBuffer fails { SwfError } {
+    let prefix: SwfPrefix = parse_prefix(data)?
+    let total_uncompressed: u64 = prefix.uncompressed_len.to_u64()
+    if total_uncompressed > limits.max_uncompressed_bytes {
+        fail .LimitExceeded { limit: limits.max_uncompressed_bytes, actual: total_uncompressed }
+    }
+    let body_len: u64 = total_uncompressed - 8u64
+
+    match prefix.compression {
+        .None => {
+            let end: u64 = if total_uncompressed < data.len() { total_uncompressed } else { data.len() }
+            let hdr: SwfHeader = parse_body_header(data, prefix, 8u64, end)?
+            let ext: SwfHeaderExt = peek_header_ext(data, hdr)
+            let tag_slice: [u8] = data[hdr.tags_offset..hdr.tags_end]
+            let tag_vec: Vec<u8> = Vec.with_capacity_u8(tag_slice.len())
+            tag_vec.push_bytes(tag_slice)
+            let norm_hdr: SwfHeader = SwfHeader {
+                compression: hdr.compression,
+                version: hdr.version,
+                uncompressed_len: hdr.uncompressed_len,
+                stage_size: hdr.stage_size,
+                frame_rate: hdr.frame_rate,
+                num_frames: hdr.num_frames,
+                tags_offset: 0u64,
+                tags_end: tag_vec.len(),
+            }
+            let norm_ext: SwfHeaderExt = SwfHeaderExt {
+                header: norm_hdr,
+                file_attributes: ext.file_attributes,
+                has_background_color: ext.has_background_color,
+                background_color: ext.background_color,
+            }
+            SwfBuffer { header: norm_ext, data: tag_vec }
+        }
+        .Zlib => {
+            let body: Vec<u8> = Vec.with_capacity_u8(body_len)
+            zlib_decompress_into(data[8u64..data.len()], body_len, mut body)?
+            let body_view: [u8] = body.view_of()
+            let hdr: SwfHeader = parse_body_header(body_view, prefix, 0u64, body_view.len())?
+            let ext: SwfHeaderExt = peek_header_ext(body_view, hdr)
+            let tag_slice: [u8] = body_view[hdr.tags_offset..hdr.tags_end]
+            let tag_vec: Vec<u8> = Vec.with_capacity_u8(tag_slice.len())
+            tag_vec.push_bytes(tag_slice)
+            let norm_hdr: SwfHeader = SwfHeader {
+                compression: hdr.compression,
+                version: hdr.version,
+                uncompressed_len: hdr.uncompressed_len,
+                stage_size: hdr.stage_size,
+                frame_rate: hdr.frame_rate,
+                num_frames: hdr.num_frames,
+                tags_offset: 0u64,
+                tags_end: tag_vec.len(),
+            }
+            let norm_ext: SwfHeaderExt = SwfHeaderExt {
+                header: norm_hdr,
+                file_attributes: ext.file_attributes,
+                has_background_color: ext.has_background_color,
+                background_color: ext.background_color,
+            }
+            SwfBuffer { header: norm_ext, data: tag_vec }
+        }
+        .Lzma => {
+            // Validate ZWS header framing before reporting unsupported compression
+            let _ = parse_zws_header_info(data, limits)?
+            fail .UnsupportedCompression
+        }
+    }
+}

@@ -1,0 +1,530 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across the complete FWS
+/// fast path (`parse_uncompressed_header`, `parse_uncompressed_header_ext`,
+/// `RawTagIter`, `parse_set_background_color`, `parse_file_attributes`,
+/// `parse_frame_label`, `parse_place_object2`, `parse_place_object3`,
+/// `FilterIter`, `parse_remove_object2`, `parse_shape_header`, `FillStyleIter`,
+/// `GradientStopIter`, `LineStyleIter`, `ShapeRecordIter`, `parse_sprite_header`),
+/// plus `std.Tape` property round-trips and zero-trap fuzzing.
+namespace swf_flash
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Zero-Allocation Fast-Path Proof
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_fold_styles(
+    payload: [u8],
+    st: ShapeStyleHeader,
+    shape_version: u8,
+    swf_version: u8,
+) -> u64 fails { SwfError } {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    let fit: FillStyleIter = FillStyleIter.from_styles(st, shape_version, swf_version)
+    loop {
+        let .Some(fv) = fit.next(payload)? else { break }
+        match fv {
+            .Color { color } => {
+                h = (h * 0x0100_0000_01b3u64) ^ color.to_argb_u32().to_u64()
+            }
+            .LinearGradient { stop_count, stops_span, .. }
+            | .RadialGradient { stop_count, stops_span, .. }
+            | .FocalGradient { stop_count, stops_span, .. } => {
+                let git: GradientStopIter = GradientStopIter.new(stops_span, stop_count, shape_version)
+                loop {
+                    let .Some(gr) = git.next(payload)? else { break }
+                    h = (h * 0x0100_0000_01b3u64) ^ gr.ratio.to_u64() ^ gr.color.to_argb_u32().to_u64()
+                }
+            }
+            .Bitmap { id, .. } => {
+                h = (h * 0x0100_0000_01b3u64) ^ id.to_u64()
+            }
+        }
+    }
+    let lit: LineStyleIter = LineStyleIter.from_styles(st, shape_version, swf_version)
+    loop {
+        let .Some(lv) = lit.next(payload)? else { break }
+        h = (h * 0x0100_0000_01b3u64) ^ lv.width.to_u64() ^ lv.flags.to_u64()
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_fws_scan(data: [u8]) -> u64 fails { SwfError } {
+    let ext: SwfHeaderExt = parse_uncompressed_header_ext(data)?
+    let hdr: SwfHeader = ext.header
+    let acc: u64 = hdr.version.to_u64()
+        ^ hdr.num_frames.to_u64()
+        ^ hdr.frame_rate.raw.to_u64()
+        ^ ext.file_attributes.raw.to_u64()
+        ^ (if ext.has_background_color { ext.background_color.to_argb_u32().to_u64() } else { 0u64 })
+
+    let it: RawTagIter = RawTagIter.from_header(hdr)
+    loop {
+        let .Some(rt) = it.next(data)? else { break }
+        let pl: [u8] = rt.payload(data)
+        acc = (acc * 0x0100_0000_01b3u64) ^ rt.code.to_u64() ^ rt.data_len
+        if rt.code == TAG_FILE_ATTRIBUTES {
+            let fa: FileAttributes = parse_file_attributes(pl)?
+            acc = acc ^ fa.raw.to_u64()
+        } else if rt.code == TAG_SET_BACKGROUND_COLOR {
+            let c: Color = parse_set_background_color(pl)?
+            acc = acc ^ c.to_argb_u32().to_u64()
+        } else if rt.code == TAG_FRAME_LABEL {
+            let fl: FrameLabelView = parse_frame_label(pl)?
+            acc = acc ^ fl.label.len ^ (if fl.is_anchor { 1u64 } else { 0u64 })
+        } else if rt.code == TAG_PLACE_OBJECT2 || rt.code == TAG_PLACE_OBJECT3 {
+            let pv_ver: u8 = if rt.code == TAG_PLACE_OBJECT2 { 2u8 } else { 3u8 }
+            let po: PlaceObjectView = parse_place_object_v(pl, pv_ver, hdr.version)?
+            acc = acc ^ po.depth.to_u64() ^ po.matrix.tx.to_u64() ^ po.color_transform.r_add.to_u64()
+            if po.has_filters {
+                let fit: FilterIter = po.filters()
+                loop {
+                    let .Some(fv) = fit.next(pl)? else { break }
+                    acc = (acc * 0x0100_0000_01b3u64) ^ fv.blur_x.raw.to_u64() ^ fv.flags.to_u64()
+                }
+            }
+        } else if rt.code == TAG_REMOVE_OBJECT2 {
+            let rm: RemoveObject = parse_remove_object2(pl)?
+            acc = acc ^ rm.depth.to_u64()
+        } else if rt.code == TAG_DEFINE_SHAPE3 || rt.code == TAG_DEFINE_SHAPE4 {
+            let sv: u8 = if rt.code == TAG_DEFINE_SHAPE3 { 3u8 } else { 4u8 }
+            let sh: ShapeHeader = parse_shape_header(pl, sv, hdr.version)?
+            acc = acc ^ sh.id.to_u64() ^ zero_alloc_fold_styles(pl, sh.styles, sv, hdr.version)?
+            let rit: ShapeRecordIter = ShapeRecordIter.from_header(sh, pl.len(), hdr.version)
+            loop {
+                let .Some(rv) = rit.next(pl)? else { break }
+                match rv {
+                    .StraightEdge { dx, dy } => {
+                        acc = (acc * 0x0100_0000_01b3u64) ^ dx.to_u64() ^ dy.to_u64()
+                    }
+                    .CurvedEdge { control_dx, control_dy, anchor_dx, anchor_dy } => {
+                        acc = (acc * 0x0100_0000_01b3u64) ^ control_dx.to_u64() ^ control_dy.to_u64() ^ anchor_dx.to_u64() ^ anchor_dy.to_u64()
+                    }
+                    .StyleChange { move_x, move_y, fill0, has_new_styles, new_styles, .. } => {
+                        acc = (acc * 0x0100_0000_01b3u64) ^ move_x.to_u64() ^ move_y.to_u64() ^ fill0.to_u64()
+                        if has_new_styles {
+                            acc = acc ^ zero_alloc_fold_styles(pl, new_styles, sv, hdr.version)?
+                        }
+                    }
+                }
+            }
+        } else if rt.code == TAG_DEFINE_SPRITE {
+            let sp: SpriteHeader = parse_sprite_header(pl)?
+            acc = acc ^ sp.id.to_u64() ^ sp.num_frames.to_u64()
+            let sit: RawTagIter = sp.tags()
+            loop {
+                let .Some(st) = sit.next(pl)? else { break }
+                acc = (acc * 0x0100_0000_01b3u64) ^ st.code.to_u64() ^ st.data_len
+            }
+        }
+    }
+    acc
+}
+
+test "budget_zero_alloc_full_fws_fast_path" {
+    let w: SwfWriter = SwfWriter.new(
+        .None,
+        19u8,
+        Rectangle.from_pixels(0i32, 800i32, 0i32, 600i32),
+        Fixed8.from_int(60i16),
+        2u16,
+    )?
+    w.tags.write_file_attributes(FileAttributes.from_bits_truncate(FILE_ATTR_IS_ACTION_SCRIPT_3))?
+    w.tags.write_set_background_color(Color.rgb(32u8, 48u8, 64u8))?
+    w.tags.write_frame_label(std.bytes.of_str("start").view_of(), false)?
+
+    // DefineShape4 with gradient + LineStyle2 + edges + NEW_STYLES
+    let fills: Vec<FillStyle> = Vec.new()
+    fills.push(.Color { color: Color.rgba(255u8, 128u8, 0u8, 255u8) })
+    let stops: Vec<GradientRecord> = Vec.new()
+    stops.push(GradientRecord { ratio: 0u8, color: Color.rgba(255u8, 0u8, 0u8, 255u8) })
+    stops.push(GradientRecord { ratio: 255u8, color: Color.rgba(0u8, 0u8, 255u8, 255u8) })
+    fills.push(.LinearGradient {
+        gradient: Gradient { matrix: Matrix.identity(), spread: .Pad, interpolation: .Rgb, records: stops },
+    })
+    let lines: Vec<LineStyle> = Vec.new()
+    lines.push(LineStyle.solid(40u16, Color.black()))
+    let recs: Vec<ShapeRecord> = Vec.new()
+    recs.push(.StyleChange {
+        data: StyleChange {
+            move_to: .Some(Point { x: 0i32, y: 0i32 }),
+            fill_style_0: .Some(1u32),
+            fill_style_1: .None,
+            line_style: .Some(1u32),
+            new_styles: .None,
+        },
+    })
+    recs.push(.StraightEdge { dx: 200i32, dy: 0i32 })
+    recs.push(.CurvedEdge { control_dx: 100i32, control_dy: 100i32, anchor_dx: 0i32, anchor_dy: 200i32 })
+    w.tags.write_define_shape(Shape {
+        version: 4u8,
+        id: 1u16,
+        shape_bounds: Rectangle.from_pixels(0i32, 20i32, 0i32, 20i32),
+        edge_bounds: Rectangle.from_pixels(0i32, 20i32, 0i32, 20i32),
+        flags: SHAPE_FLAG_HAS_SCALING_STROKES,
+        styles: ShapeStyles { fill_styles: fills, line_styles: lines },
+        records: recs,
+    })?
+
+    // DefineSprite with PlaceObject2 + ShowFrame
+    let sp: TagBuffer = TagBuffer.new(19u8)
+    sp.write_place_object(PlaceObjectSpec.place2(1u16, 1u16))?
+    sp.write_show_frame()?
+    w.tags.write_define_sprite(2u16, 1u16, sp)?
+
+    // PlaceObject3 with Blur filter + RemoveObject2 + ShowFrame
+    let flts: Vec<FilterSpec> = Vec.new()
+    flts.push(.Blur { blur_x: Fixed16.from_int(4i32), blur_y: Fixed16.from_int(4i32), flags: 0x08u8 })
+    w.tags.write_place_object(PlaceObjectSpec {
+        version: 3u8,
+        action: .Place { character_id: 2u16 },
+        depth: 1u16,
+        matrix: .Some(Matrix.translate(400i32, 300i32)),
+        color_transform: .Some(ColorTransform.identity()),
+        ratio: .None,
+        name: .Some(std.bytes.of_str("sprite_0")),
+        clip_depth: .None,
+        class_name: .None,
+        blend_mode: .Some(.Screen),
+        is_bitmap_cached: .Some(true),
+        is_visible: .Some(true),
+        background_color: .None,
+        has_image: false,
+        filters: flts,
+    })?
+    w.tags.write_show_frame()?
+    w.tags.write_remove_object(RemoveObject { depth: 1u16, has_character_id: false, character_id: 0u16 })?
+    w.tags.write_show_frame()?
+
+    let fws: Vec<u8> = w.finish()?
+    let acc: u64 = zero_alloc_fws_scan(fws.view_of())?
+    assert acc != 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property Round-Trip Tests
+// ---------------------------------------------------------------------------
+
+test "property_rect_matrix_cxform_round_trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let rect: Rectangle = Rectangle {
+        x_min: t.pick(40000u64).to_i32() - 20000i32,
+        x_max: t.pick(40000u64).to_i32() - 20000i32,
+        y_min: t.pick(40000u64).to_i32() - 20000i32,
+        y_max: t.pick(40000u64).to_i32() - 20000i32,
+    }
+    let mat: Matrix = Matrix {
+        a: Fixed16.from_bits(t.pick(524288u64).to_i32() - 262144i32),
+        b: Fixed16.from_bits(t.pick(524288u64).to_i32() - 262144i32),
+        c: Fixed16.from_bits(t.pick(524288u64).to_i32() - 262144i32),
+        d: Fixed16.from_bits(t.pick(524288u64).to_i32() - 262144i32),
+        tx: t.pick(80000u64).to_i32() - 40000i32,
+        ty: t.pick(80000u64).to_i32() - 40000i32,
+    }
+    let has_alpha: bool = t.pick(2u64) == 1u64
+    let ct: ColorTransform = ColorTransform {
+        r_mult: Fixed8.from_bits((t.pick(1024u64).to_i32() - 512i32).to_i16()),
+        g_mult: Fixed8.from_bits((t.pick(1024u64).to_i32() - 512i32).to_i16()),
+        b_mult: Fixed8.from_bits((t.pick(1024u64).to_i32() - 512i32).to_i16()),
+        a_mult: if has_alpha { Fixed8.from_bits((t.pick(1024u64).to_i32() - 512i32).to_i16()) } else { Fixed8.one() },
+        r_add: (t.pick(512u64).to_i32() - 256i32).to_i16(),
+        g_add: (t.pick(512u64).to_i32() - 256i32).to_i16(),
+        b_add: (t.pick(512u64).to_i32() - 256i32).to_i16(),
+        a_add: if has_alpha { (t.pick(512u64).to_i32() - 256i32).to_i16() } else { 0i16 },
+    }
+
+    let buf: Vec<u8> = Vec.new()
+    write_rectangle(mut buf, rect)?
+    write_matrix(mut buf, mat)?
+    write_color_transform(mut buf, ct, has_alpha)?
+
+    let s: [u8] = buf.view_of()
+    let (r2, p1) = read_rectangle_at(s, 0u64, s.len())?
+    let (m2, p2) = read_matrix_at(s, p1, s.len())?
+    let (c2, p3) = read_color_transform_at(s, p2, s.len(), has_alpha)?
+    assert r2 == rect
+    assert m2 == mat
+    assert c2 == ct
+    assert p3 == s.len()
+}
+
+test "property_zlib_and_swf_fws_cws_round_trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let comp: Compression = if t.pick(2u64) == 0u64 { .None } else { .Zlib }
+    let ver: u8 = (6u64 + t.pick(14u64)).to_u8()
+    let nframes: u16 = (1u64 + t.pick(8u64)).to_u16()
+    let w: SwfWriter = SwfWriter.new(
+        comp,
+        ver,
+        Rectangle { x_min: 0i32, x_max: (t.pick(20000u64) + 20u64).to_i32(), y_min: 0i32, y_max: (t.pick(20000u64) + 20u64).to_i32() },
+        Fixed8.from_bits((t.pick(15360u64) + 256u64).to_i16()),
+        nframes,
+    )?
+    let bg: Color = Color.rgb(t.pick(256u64).to_u8(), t.pick(256u64).to_u8(), t.pick(256u64).to_u8())
+    w.tags.write_set_background_color(bg)?
+
+    let fills: Vec<FillStyle> = Vec.new()
+    fills.push(.Color { color: Color.rgba(t.pick(256u64).to_u8(), t.pick(256u64).to_u8(), t.pick(256u64).to_u8(), 255u8) })
+    let lines: Vec<LineStyle> = Vec.new()
+    lines.push(LineStyle.solid((20u64 + t.pick(200u64)).to_u16(), Color.rgba(10u8, 20u8, 30u8, 255u8)))
+    let recs: Vec<ShapeRecord> = Vec.new()
+    recs.push(.StyleChange {
+        data: StyleChange {
+            move_to: .Some(Point { x: t.pick(4000u64).to_i32() - 2000i32, y: t.pick(4000u64).to_i32() - 2000i32 }),
+            fill_style_0: .Some(1u32),
+            fill_style_1: .None,
+            line_style: .Some(1u32),
+            new_styles: .None,
+        },
+    })
+    let nedges: u64 = 1u64 + t.pick(8u64)
+    let ei: u64 = 0u64
+    while ei < nedges {
+        if t.pick(2u64) == 0u64 {
+            recs.push(.StraightEdge {
+                dx: t.pick(2000u64).to_i32() - 1000i32,
+                dy: t.pick(2000u64).to_i32() - 1000i32,
+            })
+        } else {
+            recs.push(.CurvedEdge {
+                control_dx: t.pick(2000u64).to_i32() - 1000i32,
+                control_dy: t.pick(2000u64).to_i32() - 1000i32,
+                anchor_dx: t.pick(2000u64).to_i32() - 1000i32,
+                anchor_dy: t.pick(2000u64).to_i32() - 1000i32,
+            })
+        }
+        ei += 1u64
+    }
+    w.tags.write_define_shape(Shape {
+        version: 3u8,
+        id: 1u16,
+        shape_bounds: Rectangle.from_pixels(-100i32, 100i32, -100i32, 100i32),
+        edge_bounds: Rectangle.from_pixels(-100i32, 100i32, -100i32, 100i32),
+        flags: SHAPE_FLAG_HAS_NON_SCALING_STROKES,
+        styles: ShapeStyles { fill_styles: fills, line_styles: lines },
+        records: recs,
+    })?
+    w.tags.write_show_frame()?
+
+    let bytes: Vec<u8> = w.finish()?
+    let doc: SwfDocument = parse_swf(bytes.view_of())?
+    assert doc.header.header.version == ver
+    assert doc.header.header.num_frames == nframes
+    assert doc.header.has_background_color && doc.header.background_color == bg
+    assert doc.tags.len() == 3u64
+    match doc.tags.get_view(1u64) ?? { assert false; return } {
+        .DefineShape { shape } => {
+            assert shape.records.len() == 1u64 + nedges
+        }
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz Tests on Arbitrary & Mutated SWF Streams
+// ---------------------------------------------------------------------------
+
+test "fuzz_arbitrary_bytes_never_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(128u64)
+    let buf: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    let i: u64 = 0u64
+    while i < len {
+        buf[i] = t.pick(256u64).to_u8()
+        i += 1u64
+    }
+    let sl: [u8] = buf.view_of()
+    let lim: SwfLimits = SwfLimits {
+        max_uncompressed_bytes: 8192u64,
+        max_tags: 64u64,
+        max_sprite_depth: 4u32,
+        max_styles: 64u64,
+        max_shape_records: 256u64,
+        max_entries: 64u64,
+    }
+    let _ = try parse_prefix(sl)
+    let _ = try parse_uncompressed_header(sl)
+    let _ = try parse_swf_with_limits(sl, lim)
+    let _ = try zlib_decompress(sl, 4096u64)
+    let _ = try parse_place_object1(sl)
+    let _ = try parse_place_object2(sl, 19u8)
+    let _ = try parse_place_object3(sl, 19u8)
+    let _ = try parse_define_shape(sl, 4u8, 19u8, lim)
+    let _ = try parse_define_edit_text(sl)
+    let _ = try parse_define_font_info(sl, 2u8)
+    assert true
+}
+
+test "fuzz_mutated_valid_fws_and_cws_never_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let lim: SwfLimits = SwfLimits {
+        max_uncompressed_bytes: 16384u64,
+        max_tags: 64u64,
+        max_sprite_depth: 4u32,
+        max_styles: 64u64,
+        max_shape_records: 256u64,
+        max_entries: 64u64,
+    }
+    let comp: Compression = if t.pick(2u64) == 0u64 { .None } else { .Zlib }
+    let w: SwfWriter = SwfWriter.new(comp, 19u8, Rectangle.from_pixels(0i32, 320i32, 0i32, 240i32), Fixed8.from_int(30i16), 1u16)?
+    w.tags.write_file_attributes(FileAttributes.from_bits_truncate(FILE_ATTR_IS_ACTION_SCRIPT_3))?
+    w.tags.write_set_background_color(Color.rgb(10u8, 20u8, 30u8))?
+    w.tags.write_place_object(PlaceObjectSpec.place2(1u16, 1u16))?
+    w.tags.write_show_frame()?
+    let bytes: Vec<u8> = w.finish()?
+
+    let flips: u64 = 1u64 + t.pick(5u64)
+    let f: u64 = 0u64
+    while f < flips && bytes.len() > 0u64 {
+        let idx: u64 = t.pick(bytes.len())
+        bytes[idx] = t.pick(256u64).to_u8()
+        f += 1u64
+    }
+    let cut: u64 = if bytes.len() > 0u64 { t.pick(bytes.len() + 1u64) } else { 0u64 }
+    let mutated: [u8] = bytes.view_of()[0u64..cut]
+    let _ = try parse_swf_with_limits(mutated, lim)
+    let _ = try zero_alloc_fws_scan(mutated)
+    assert true
+}
+
+// ---------------------------------------------------------------------------
+// 4. Dedicated Zero-Alloc Budget Proofs per Subsystem & Bitstream Property Test
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_header_and_tags_only(data: [u8]) -> u64 fails { SwfError } {
+    let hdr: SwfHeader = parse_uncompressed_header(data)?
+    let it: RawTagIter = RawTagIter.from_header(hdr)
+    let count: u64 = 0u64
+    loop {
+        let .Some(rt) = it.next(data)? else { break }
+        count += 1u64 + (rt.code.to_u64() & 1u64)
+    }
+    count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_shape_records_only(payload: [u8], swf_ver: u8) -> u64 fails { SwfError } {
+    let sh: ShapeHeader = parse_shape_header(payload, 4u8, swf_ver)?
+    let rit: ShapeRecordIter = ShapeRecordIter.from_header(sh, payload.len(), swf_ver)
+    let n: u64 = 0u64
+    loop {
+        let .Some(_) = rit.next(payload)? else { break }
+        n += 1u64
+    }
+    n
+}
+
+test "budget_zero_alloc_header_raw_tags_and_shape_iter" {
+    let w: SwfWriter = SwfWriter.new(.None, 19u8, Rectangle.from_pixels(0i32, 640i32, 0i32, 480i32), Fixed8.from_int(30i16), 1u16)?
+    let fills: Vec<FillStyle> = Vec.new()
+    fills.push(.Color { color: Color.rgba(10u8, 20u8, 30u8, 255u8) })
+    let lines: Vec<LineStyle> = Vec.new()
+    lines.push(LineStyle.solid(20u16, Color.white()))
+    let recs: Vec<ShapeRecord> = Vec.new()
+    recs.push(.StyleChange {
+        data: StyleChange {
+            move_to: .Some(Point { x: 0i32, y: 0i32 }),
+            fill_style_0: .Some(1u32),
+            fill_style_1: .None,
+            line_style: .Some(1u32),
+            new_styles: .None,
+        },
+    })
+    recs.push(.StraightEdge { dx: 100i32, dy: 0i32 })
+    recs.push(.StraightEdge { dx: 0i32, dy: 100i32 })
+    recs.push(.CurvedEdge { control_dx: -50i32, control_dy: 25i32, anchor_dx: -100i32, anchor_dy: -100i32 })
+    w.tags.write_define_shape(Shape {
+        version: 4u8,
+        id: 1u16,
+        shape_bounds: Rectangle.from_pixels(0i32, 10i32, 0i32, 10i32),
+        edge_bounds: Rectangle.from_pixels(0i32, 10i32, 0i32, 10i32),
+        flags: 0u8,
+        styles: ShapeStyles { fill_styles: fills, line_styles: lines },
+        records: recs,
+    })?
+    w.tags.write_show_frame()?
+    let fws: Vec<u8> = w.finish()?
+
+    assert zero_alloc_header_and_tags_only(fws.view_of())? >= 2u64
+    let hdr: SwfHeader = parse_uncompressed_header(fws.view_of())?
+    let rit: RawTagIter = RawTagIter.from_header(hdr)
+    let .Some(rt) = rit.next(fws.view_of())? else { assert false; return }
+    assert rt.code == TAG_DEFINE_SHAPE4
+    assert zero_alloc_shape_records_only(rt.payload(fws.view_of()), 19u8)? == 4u64
+}
+
+test "property_bitstream_ubits_sbits_round_trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = 1u64 + t.pick(16u64)
+    let widths: Vec<u32> = Vec.with_capacity(count)
+    let vals: Vec<i32> = Vec.with_capacity(count)
+    let is_signed: Vec<bool> = Vec.with_capacity(count)
+    let out: Vec<u8> = Vec.new()
+    let bw: BitWriter = BitWriter.new()
+    let i: u64 = 0u64
+    while i < count {
+        let signed: bool = t.pick(2u64) == 1u64
+        let w: u32 = (1u64 + t.pick(24u64)).to_u32()
+        widths.push(w)
+        is_signed.push(signed)
+        if signed {
+            let max_mag: u64 = 1u64 << (w - 1u32).to_u64()
+            let v: i32 = (t.pick(max_mag * 2u64).to_i64() - max_mag.to_i64()).to_i32()
+            vals.push(v)
+            bw_write_sbits(mut out, mut bw, w, v)?
+        } else {
+            let max_u: u64 = 1u64 << w.to_u64()
+            let u: u32 = t.pick(max_u).to_u32()
+            vals.push(u.to_i32())
+            bw_write_ubits(mut out, mut bw, w, u)?
+        }
+        i += 1u64
+    }
+    bw_flush_byte(mut out, mut bw)
+
+    let br: BitReader = BitReader.from_slice(out.view_of())
+    let j: u64 = 0u64
+    while j < count {
+        if is_signed[j] {
+            assert read_sbits(out.view_of(), mut br, widths[j])? == vals[j]
+        } else {
+            assert read_ubits(out.view_of(), mut br, widths[j])? == vals[j].to_u32()
+        }
+        j += 1u64
+    }
+    assert j == count && count >= 1u64
+}
+
+test "property_encoded_u32_and_zlib_payload_round_trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // EncodedU32 across full 32-bit range
+    let v: u32 = (t.pick(65536u64) | (t.pick(65536u64) << 16u64)).to_u32()
+    let eb: Vec<u8> = Vec.new()
+    write_encoded_u32(mut eb, v)
+    let (v2, ep) = read_encoded_u32_at(eb.view_of(), 0u64, eb.len())?
+    assert v2 == v && ep == eb.len()
+
+    // Zlib round-trip with repeated + random byte segments (exercises LZ77 matches & literals)
+    let n: u64 = t.pick(256u64)
+    let raw: Vec<u8> = Vec.with_capacity_u8(n)
+    let k: u64 = 0u64
+    while k < n {
+        if k >= 4u64 && t.pick(3u64) == 0u64 {
+            raw.push(raw[k - 4u64])
+        } else {
+            raw.push(t.pick(256u64).to_u8())
+        }
+        k += 1u64
+    }
+    let z: Vec<u8> = zlib_compress(raw.view_of())
+    let back: Vec<u8> = zlib_decompress(z.view_of(), n + 16u64)?
+    assert back.len() == raw.len()
+    let m: u64 = 0u64
+    while m < n {
+        assert back[m] == raw[m]
+        m += 1u64
+    }
+}

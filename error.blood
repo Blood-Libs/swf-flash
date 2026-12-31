@@ -1,0 +1,307 @@
+/// Zero-allocation error taxonomy (`SwfError`), anti-zip-bomb `SwfLimits`,
+/// zero-copy `ByteSpan`, checked integer arithmetic, and little-endian wire
+/// helpers shared across all `swf_flash` modules.
+namespace swf_flash
+
+/// Default maximum recursion depth when parsing nested `DefineSprite` tags.
+pub const MAX_SPRITE_DEPTH: u32 = 16u32
+
+/// Default maximum uncompressed SWF payload size (64 MiB).
+pub const DEFAULT_MAX_UNCOMPRESSED_BYTES: u64 = 67_108_864u64
+
+/// All recoverable parsing, validation, decompression, and writing errors
+/// across Adobe SWF v1-v19 streams.
+@derive(Copy, Eq, Show)
+pub enum SwfError {
+    /// Input buffer ended before the required byte or bit count was available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// Stream did not begin with a valid SWF signature (`FWS`, `CWS`, `ZWS`, `GFX`, `CFX`).
+    InvalidMagic
+    /// SWF version byte was `0` (invalid per Flash Player 9+ / SWF19).
+    InvalidVersion
+    /// Declared SWF uncompressed length was `< 8` or inconsistent with the stream.
+    InvalidLength { pub declared: u32, pub actual: u64 }
+    /// Security or anti-zip-bomb limit in `SwfLimits` was exceeded.
+    LimitExceeded { pub limit: u64, pub actual: u64 }
+    /// Checked unsigned integer arithmetic overflowed format or `u64` bounds.
+    IntegerOverflow
+    /// Requested bit width exceeded the supported range (`> 32` bits).
+    InvalidBitWidth { pub bits: u32 }
+    /// Zlib (RFC 1950) header was malformed, unsupported compression method, or used preset dict.
+    InvalidZlibHeader
+    /// DEFLATE (RFC 1951) stream was corrupt, over-subscribed, or referenced out-of-window distance.
+    CorruptDeflateData
+    /// Zlib trailing Adler-32 checksum did not match the decompressed payload.
+    Adler32Mismatch { pub expected: u32, pub actual: u32 }
+    /// Compression format is recognized (e.g. `ZWS` LZMA) but decompression is not enabled/supported.
+    UnsupportedCompression
+    /// Tag header (`RecordHeader`) was malformed or extended length exceeded remaining stream.
+    InvalidTagHeader
+    /// Tag payload data was malformed for the given tag code.
+    InvalidTagData { pub tag_code: u16 }
+    /// Nested `DefineSprite` exceeded `SwfLimits.max_sprite_depth`.
+    MaxSpriteDepthExceeded { pub max_depth: u32 }
+    /// Null-terminated SWF string lacked a trailing `0x00` byte within the tag bounds.
+    UnterminatedString
+    /// Unrecognized `FillStyle` type byte inside a `DefineShape` tag.
+    InvalidFillStyle { pub style_type: u8 }
+    /// Unrecognized `Filter` ID byte inside `PlaceObject3` (valid IDs are `0..=7`).
+    InvalidFilterType { pub filter_type: u8 }
+    /// Unrecognized `BlendMode` byte inside `PlaceObject3`.
+    InvalidBlendMode { pub mode: u8 }
+    /// Unrecognized `DefineBitsLossless` bitmap format code (valid codes are `3`, `4`, `5`).
+    InvalidBitmapFormat { pub format: u8 }
+    /// Unrecognized `SoundFormat` audio compression or sample rate code.
+    InvalidSoundFormat
+    /// Unrecognized `Language` code in `DefineFontInfo2`.
+    InvalidLanguage { pub code: u8 }
+    /// Writer received out-of-range coordinates, counts, tag code, or invalid payload.
+    InvalidWriterInput
+    /// Caller-supplied buffer was too small for the requested decode operation.
+    BufferTooSmall { pub needed: u64, pub provided: u64 }
+}
+
+/// Configurable anti-zip-bomb and resource limits for SWF decompression and parsing.
+@derive(Copy, Eq, Show)
+pub struct SwfLimits {
+    /// Maximum allowed decompressed SWF size in bytes (including the 8-byte prefix).
+    pub max_uncompressed_bytes: u64
+    /// Maximum total tags parsed in a single SWF document or sprite.
+    pub max_tags: u64
+    /// Maximum nesting depth of `DefineSprite` tags.
+    pub max_sprite_depth: u32
+    /// Maximum fill styles or line styles per style array.
+    pub max_styles: u64
+    /// Maximum shape records per `DefineShape`.
+    pub max_shape_records: u64
+    /// Maximum items in variable-length tables (`ExportAssets`, `SymbolClass`, `SceneLabels`, `Filters`).
+    pub max_entries: u64
+}
+
+/// Conservative default `SwfLimits` (64 MiB uncompressed cap, 16 sprite nesting depth).
+pub fn SwfLimits.default_val() -> SwfLimits {
+    SwfLimits {
+        max_uncompressed_bytes: DEFAULT_MAX_UNCOMPRESSED_BYTES,
+        max_tags: 1_000_000u64,
+        max_sprite_depth: MAX_SPRITE_DEPTH,
+        max_styles: 65_535u64,
+        max_shape_records: 1_000_000u64,
+        max_entries: 65_535u64,
+    }
+}
+
+/// Zero-copy half-open byte range `[start, start + len)` within an SWF buffer.
+@derive(Copy, Eq, Show)
+pub struct ByteSpan {
+    pub start: u64
+    pub len: u64
+}
+
+/// Empty `ByteSpan` at offset `0`.
+@inline(always)
+pub fn ByteSpan.empty() -> ByteSpan {
+    ByteSpan { start: 0u64, len: 0u64 }
+}
+
+/// Construct a `ByteSpan` from `start` and `len`.
+@inline(always)
+pub fn ByteSpan.new(start: u64, len: u64) -> ByteSpan {
+    ByteSpan { start, len }
+}
+
+/// Exclusive end offset `start + len`.
+@inline(always)
+pub fn ByteSpan.end(s: ByteSpan) -> u64 {
+    s.start + s.len
+}
+
+/// True if `len == 0`.
+@inline(always)
+pub fn ByteSpan.is_empty(s: ByteSpan) -> bool {
+    s.len == 0u64
+}
+
+/// Borrow the byte slice referenced by `s` inside `buf` (returns empty slice if out of bounds).
+@inline(always)
+pub fn ByteSpan.slice(s: ByteSpan, buf: [u8]) -> [u8] {
+    if s.start > buf.len() || s.len > buf.len() - s.start {
+        return buf[0u64..0u64]
+    }
+    buf[s.start..(s.start + s.len)]
+}
+
+/// Copy the bytes referenced by `s` inside `buf` into an owned `Vec<u8>`.
+pub fn ByteSpan.to_vec(s: ByteSpan, buf: [u8]) -> Vec<u8> {
+    let sl: [u8] = s.slice(buf)
+    let out: Vec<u8> = Vec.with_capacity_u8(sl.len())
+    out.push_bytes(sl)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Checked Arithmetic & Wire Reading Helpers
+// ---------------------------------------------------------------------------
+
+/// Checked `u64` addition, failing with `SwfError.IntegerOverflow` on wrap.
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { SwfError } {
+    if a > std.u64.MAX - b {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+/// Ensure `[pos, pos + need)` fits inside `end`, failing with `Truncated` otherwise.
+@inline(always)
+pub fn ensure_avail(pos: u64, end: u64, need: u64) fails { SwfError } {
+    if pos > end || need > end - pos {
+        let avail: u64 = if pos <= end { end - pos } else { 0u64 }
+        fail .Truncated { needed: need, available: avail }
+    }
+}
+
+/// Read one `u8` at `pos` within `end`, returning `(value, next_pos)`.
+@inline(always)
+pub fn read_u8_at(data: [u8], pos: u64, end: u64) -> (u8, u64) fails { SwfError } {
+    ensure_avail(pos, end, 1u64)?
+    (data[pos], pos + 1u64)
+}
+
+/// Read one little-endian `u16` at `pos` within `end`.
+@inline(always)
+pub fn read_u16_le_at(data: [u8], pos: u64, end: u64) -> (u16, u64) fails { SwfError } {
+    ensure_avail(pos, end, 2u64)?
+    let v: u16 = data[pos].to_u16() | (data[pos + 1u64].to_u16() << 8u16)
+    (v, pos + 2u64)
+}
+
+/// Read one little-endian `i16` at `pos` within `end`.
+@inline(always)
+@overflow(wrap)
+pub fn read_i16_le_at(data: [u8], pos: u64, end: u64) -> (i16, u64) fails { SwfError } {
+    let (v, next) = read_u16_le_at(data, pos, end)?
+    (v.to_i16(), next)
+}
+
+/// Read one little-endian `u32` at `pos` within `end`.
+@inline(always)
+pub fn read_u32_le_at(data: [u8], pos: u64, end: u64) -> (u32, u64) fails { SwfError } {
+    ensure_avail(pos, end, 4u64)?
+    let v: u32 = data[pos].to_u32()
+        | (data[pos + 1u64].to_u32() << 8u32)
+        | (data[pos + 2u64].to_u32() << 16u32)
+        | (data[pos + 3u64].to_u32() << 24u32)
+    (v, pos + 4u64)
+}
+
+/// Read one little-endian `i32` at `pos` within `end`.
+@inline(always)
+@overflow(wrap)
+pub fn read_i32_le_at(data: [u8], pos: u64, end: u64) -> (i32, u64) fails { SwfError } {
+    let (v, next) = read_u32_le_at(data, pos, end)?
+    (v.to_i32(), next)
+}
+
+/// Read a null-terminated SWF string (`STRING`) inside `[pos, end)`, returning `(span_without_nul, next_pos_after_nul)`.
+pub fn read_cstr_span_at(data: [u8], pos: u64, end: u64) -> (ByteSpan, u64) fails { SwfError } {
+    let p: u64 = pos
+    while p < end {
+        if data[p] == 0u8 {
+            return (ByteSpan { start: pos, len: p - pos }, p + 1u64)
+        }
+        p += 1u64
+    }
+    fail .UnterminatedString
+}
+
+/// Read a length-prefixed SWF string (`u8 len` + bytes, stripping trailing NUL if present as in `DefineFontInfo`).
+pub fn read_len_str_span_at(data: [u8], pos: u64, end: u64) -> (ByteSpan, u64) fails { SwfError } {
+    let (raw_len, p1) = read_u8_at(data, pos, end)?
+    let n: u64 = raw_len.to_u64()
+    ensure_avail(p1, end, n)?
+    let eff: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        if data[p1 + i] == 0u8 {
+            eff = i
+            break
+        }
+        i += 1u64
+    }
+    (ByteSpan { start: p1, len: eff }, p1 + n)
+}
+
+/// Read a variable-length `EncodedU32` (LEB128 1..5 bytes, SWF19 p.16) inside `[pos, end)`.
+pub fn read_encoded_u32_at(data: [u8], pos: u64, end: u64) -> (u32, u64) fails { SwfError } {
+    let val: u32 = 0u32
+    let p: u64 = pos
+    let shift: u32 = 0u32
+    while shift < 35u32 {
+        let (b, next) = read_u8_at(data, p, end)?
+        p = next
+        let low: u32 = (b & 0x7Fu8).to_u32()
+        if shift < 28u32 {
+            val = val | (low << shift)
+        } else {
+            // 5th byte contributes only bits 0..3 into bits 28..31 (matches Flash & Ruffle)
+            val = val | ((low & 0x0Fu32) << 28u32)
+        }
+        if (b & 0x80u8) == 0u8 {
+            return (val, p)
+        }
+        shift += 7u32
+    }
+    (val, p)
+}
+
+/// Write a variable-length `EncodedU32` (1..5 bytes) into `out`.
+pub fn write_encoded_u32(mut out: Vec<u8>, value: u32) {
+    let n: u32 = value
+    while true {
+        let b: u8 = (n & 0x7Fu32).to_u8()
+        n = n >> 7u32
+        if n != 0u32 {
+            b = b | 0x80u8
+        }
+        out.push(b)
+        if n == 0u32 {
+            break
+        }
+    }
+}
+
+/// Push a little-endian `u16` into `out`.
+@inline(always)
+pub fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+/// Push a little-endian `i16` into `out`.
+@inline(always)
+@overflow(wrap)
+pub fn push_i16_le(mut out: Vec<u8>, v: i16) {
+    push_u16_le(mut out, v.to_u16())
+}
+
+/// Push a little-endian `u32` into `out`.
+@inline(always)
+pub fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// Push a little-endian `i32` into `out`.
+@inline(always)
+@overflow(wrap)
+pub fn push_i32_le(mut out: Vec<u8>, v: i32) {
+    push_u32_le(mut out, v.to_u32())
+}
+
+/// Push a null-terminated SWF string (`bytes` + `0x00`) into `out`.
+pub fn push_cstr_bytes(mut out: Vec<u8>, s: [u8]) {
+    out.push_bytes(s)
+    out.push(0u8)
+}

@@ -1,0 +1,625 @@
+/// Comprehensive tests for `DefineShape` (1..4), `FillStyle` (solid, linear/radial/focal
+/// gradients, bitmap), `LineStyle`/`LineStyle2`, `ShapeRecord` (`StyleChange`, `NEW_STYLES`,
+/// `StraightEdge` H/V/general, `CurvedEdge`), extended style counts (`>= 255`),
+/// `PlaceObject` (1..3), `RemoveObject` (1..2), all 8 Flash filters, `ClipActions`,
+/// and upstream Ruffle #7098 edge cases.
+namespace swf_flash
+
+test "define_shape_1_2_3_4_fill_line_styles_and_edges_round_trip" {
+    let w: SwfWriter = SwfWriter.new(
+        .None,
+        19u8,
+        Rectangle.from_pixels(0i32, 800i32, 0i32, 600i32),
+        Fixed8.from_int(60i16),
+        1u16,
+    )?
+
+    // DefineShape1 (RGB solid + LineStyle1 + H/V/General StraightEdge + CurvedEdge)
+    let f1: Vec<FillStyle> = Vec.new()
+    f1.push(.Color { color: Color.rgb(255u8, 0u8, 0u8) })
+    let l1: Vec<LineStyle> = Vec.new()
+    l1.push(LineStyle.solid(40u16, Color.rgb(0u8, 0u8, 0u8)))
+    let r1: Vec<ShapeRecord> = Vec.new()
+    r1.push(.StyleChange {
+        data: StyleChange {
+            move_to: .Some(Point { x: 100i32, y: 200i32 }),
+            fill_style_0: .Some(1u32),
+            fill_style_1: .None,
+            line_style: .Some(1u32),
+            new_styles: .None,
+        },
+    })
+    r1.push(.StraightEdge { dx: 400i32, dy: 0i32 }) // horizontal
+    r1.push(.StraightEdge { dx: 0i32, dy: 300i32 }) // vertical
+    r1.push(.StraightEdge { dx: -200i32, dy: -150i32 }) // general diagonal
+    r1.push(.CurvedEdge { control_dx: -100i32, control_dy: 50i32, anchor_dx: -100i32, anchor_dy: -200i32 })
+    w.tags.write_define_shape(Shape {
+        version: 1u8,
+        id: 1u16,
+        shape_bounds: Rectangle { x_min: 100i32, x_max: 500i32, y_min: 200i32, y_max: 500i32 },
+        edge_bounds: Rectangle { x_min: 100i32, x_max: 500i32, y_min: 200i32, y_max: 500i32 },
+        flags: SHAPE_FLAG_HAS_NON_SCALING_STROKES,
+        styles: ShapeStyles { fill_styles: f1, line_styles: l1 },
+        records: r1,
+    })?
+
+    // DefineShape4 (RGBA solid, LinearGradient, RadialGradient, FocalGradient, Bitmap, LineStyle2 w/ Miter & Fill, NEW_STYLES)
+    let f4: Vec<FillStyle> = Vec.new()
+    f4.push(.Color { color: Color.rgba(10u8, 20u8, 30u8, 180u8) })
+
+    let g_stops: Vec<GradientRecord> = Vec.new()
+    g_stops.push(GradientRecord { ratio: 0u8, color: Color.rgba(255u8, 0u8, 0u8, 255u8) })
+    g_stops.push(GradientRecord { ratio: 128u8, color: Color.rgba(0u8, 255u8, 0u8, 200u8) })
+    g_stops.push(GradientRecord { ratio: 255u8, color: Color.rgba(0u8, 0u8, 255u8, 128u8) })
+    f4.push(.LinearGradient {
+        gradient: Gradient {
+            matrix: Matrix.scale(Fixed16.from_f64(0.5), Fixed16.from_f64(0.5)),
+            spread: .Reflect,
+            interpolation: .LinearRgb,
+            records: g_stops,
+        },
+    })
+
+    let fg_stops: Vec<GradientRecord> = Vec.new()
+    fg_stops.push(GradientRecord { ratio: 0u8, color: Color.rgba(255u8, 255u8, 0u8, 255u8) })
+    fg_stops.push(GradientRecord { ratio: 255u8, color: Color.rgba(255u8, 0u8, 255u8, 0u8) })
+    f4.push(.FocalGradient {
+        gradient: Gradient {
+            matrix: Matrix.translate(100i32, 100i32),
+            spread: .Repeat,
+            interpolation: .Rgb,
+            records: fg_stops,
+        },
+        focal_point: Fixed8.from_f64(-0.5),
+    })
+    f4.push(.Bitmap {
+        id: 77u16,
+        matrix: Matrix.identity(),
+        is_smoothed: true,
+        is_repeating: false,
+    })
+
+    let l4: Vec<LineStyle> = Vec.new()
+    l4.push(LineStyle {
+        width: 60u16,
+        flags: LINE_STYLE_PIXEL_HINTING | LINE_STYLE_JOIN_MITER | (2u16 << 6u16) | (1u16 << 8u16),
+        miter_limit: Fixed8.from_f64(3.0),
+        fill: .Color { color: Color.rgba(200u8, 100u8, 50u8, 255u8) },
+    })
+    l4.push(LineStyle {
+        width: 80u16,
+        flags: LINE_STYLE_HAS_FILL | LINE_STYLE_NO_CLOSE | LINE_STYLE_JOIN_BEVEL,
+        miter_limit: Fixed8.zero(),
+        fill: .Bitmap { id: 77u16, matrix: Matrix.identity(), is_smoothed: false, is_repeating: true },
+    })
+
+    // Mid-shape NEW_STYLES switch
+    let ns_fills: Vec<FillStyle> = Vec.new()
+    ns_fills.push(.Color { color: Color.rgba(0u8, 255u8, 128u8, 255u8) })
+    let ns_lines: Vec<LineStyle> = Vec.new()
+    ns_lines.push(LineStyle.solid(20u16, Color.rgba(12u8, 34u8, 56u8, 255u8)))
+
+    let r4: Vec<ShapeRecord> = Vec.new()
+    r4.push(.StyleChange {
+        data: StyleChange {
+            move_to: .Some(Point { x: -500i32, y: -500i32 }),
+            fill_style_0: .Some(2u32),
+            fill_style_1: .Some(3u32),
+            line_style: .Some(1u32),
+            new_styles: .None,
+        },
+    })
+    r4.push(.StraightEdge { dx: 1000i32, dy: 0i32 })
+    r4.push(.CurvedEdge { control_dx: 0i32, control_dy: 500i32, anchor_dx: -500i32, anchor_dy: 500i32 })
+    r4.push(.StyleChange {
+        data: StyleChange {
+            move_to: .Some(Point { x: 0i32, y: 0i32 }),
+            fill_style_0: .Some(1u32),
+            fill_style_1: .None,
+            line_style: .Some(1u32),
+            new_styles: .Some(ShapeStyles { fill_styles: ns_fills, line_styles: ns_lines }),
+        },
+    })
+    r4.push(.StraightEdge { dx: 0i32, dy: -250i32 })
+
+    w.tags.write_define_shape(Shape {
+        version: 4u8,
+        id: 2u16,
+        shape_bounds: Rectangle { x_min: -560i32, x_max: 560i32, y_min: -560i32, y_max: 560i32 },
+        edge_bounds: Rectangle { x_min: -500i32, x_max: 500i32, y_min: -500i32, y_max: 500i32 },
+        flags: SHAPE_FLAG_HAS_SCALING_STROKES | SHAPE_FLAG_NON_ZERO_WINDING_RULE,
+        styles: ShapeStyles { fill_styles: f4, line_styles: l4 },
+        records: r4,
+    })?
+    w.tags.write_show_frame()?
+
+    let bytes: Vec<u8> = w.finish()?
+    let doc: SwfDocument = parse_swf(bytes.view_of())?
+    assert doc.tags.len() == 3u64
+
+    // Check DefineShape1
+    match doc.tags.get_view(0u64) ?? { assert false; return } {
+        .DefineShape { shape } => {
+            assert shape.version == 1u8 && shape.id == 1u16
+            assert shape.styles.fill_styles.len() == 1u64
+            assert shape.styles.line_styles.len() == 1u64
+            assert shape.records.len() == 5u64
+            match shape.records.get_view(4u64) ?? { assert false; return } {
+                .CurvedEdge { control_dx, control_dy, anchor_dx, anchor_dy } => {
+                    assert control_dx == -100i32 && control_dy == 50i32
+                    assert anchor_dx == -100i32 && anchor_dy == -200i32
+                }
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+
+    // Check DefineShape4
+    match doc.tags.get_view(1u64) ?? { assert false; return } {
+        .DefineShape { shape } => {
+            assert shape.version == 4u8 && shape.id == 2u16
+            assert shape.flags == (SHAPE_FLAG_HAS_SCALING_STROKES | SHAPE_FLAG_NON_ZERO_WINDING_RULE)
+            assert shape.styles.fill_styles.len() == 4u64
+            assert shape.styles.line_styles.len() == 2u64
+            assert shape.styles.line_styles[0u64].miter_limit == Fixed8.from_f64(3.0)
+            assert shape.records.len() == 5u64
+            match shape.records.get_view(3u64) ?? { assert false; return } {
+                .StyleChange { data } => {
+                    assert data.new_styles is .Some(_)
+                    if data.new_styles is .Some(ns) {
+                        assert ns.fill_styles.len() == 1u64 && ns.line_styles.len() == 1u64
+                    }
+                }
+                _ => assert false,
+            }
+            match shape.records.get_view(4u64) ?? { assert false; return } {
+                .StraightEdge { dx, dy } => {
+                    assert dx == 0i32 && dy == -250i32
+                }
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+}
+
+test "define_shape_extended_style_counts_above_255" {
+    // Matches Ruffle `write::tests::shape_extended_style_counts` (300 fill + 300 line styles)
+    let fills: Vec<FillStyle> = Vec.with_capacity(300u64)
+    let lines: Vec<LineStyle> = Vec.with_capacity(300u64)
+    let i: u64 = 0u64
+    while i < 300u64 {
+        fills.push(.Color { color: Color.rgba((i & 255u64).to_u8(), 10u8, 20u8, 255u8) })
+        lines.push(LineStyle.solid(20u16, Color.rgba(0u8, (i & 255u64).to_u8(), 0u8, 255u8)))
+        i += 1u64
+    }
+    let recs: Vec<ShapeRecord> = Vec.new()
+    recs.push(.StyleChange {
+        data: StyleChange {
+            move_to: .Some(Point { x: 0i32, y: 0i32 }),
+            fill_style_0: .Some(299u32),
+            fill_style_1: .None,
+            line_style: .Some(299u32),
+            new_styles: .None,
+        },
+    })
+    recs.push(.StraightEdge { dx: 100i32, dy: 0i32 })
+
+    let w: SwfWriter = SwfWriter.new(.None, 10u8, Rectangle.zero(), Fixed8.one(), 1u16)?
+    w.tags.write_define_shape(Shape {
+        version: 3u8,
+        id: 99u16,
+        shape_bounds: Rectangle.zero(),
+        edge_bounds: Rectangle.zero(),
+        flags: SHAPE_FLAG_HAS_NON_SCALING_STROKES,
+        styles: ShapeStyles { fill_styles: fills, line_styles: lines },
+        records: recs,
+    })?
+    let bytes: Vec<u8> = w.finish()?
+    let doc: SwfDocument = parse_swf(bytes.view_of())?
+    match doc.tags.get_view(0u64) ?? { assert false; return } {
+        .DefineShape { shape } => {
+            assert shape.styles.fill_styles.len() == 300u64
+            assert shape.styles.line_styles.len() == 300u64
+            match shape.records.get_view(0u64) ?? { assert false; return } {
+                .StyleChange { data } => {
+                    assert data.fill_style_0 == .Some(299u32)
+                    assert data.line_style == .Some(299u32)
+                }
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+}
+
+test "place_object_1_2_3_filters_blend_and_remove_round_trip" {
+    let w: SwfWriter = SwfWriter.new(
+        .None,
+        19u8,
+        Rectangle.from_pixels(0i32, 640i32, 0i32, 480i32),
+        Fixed8.from_int(30i16),
+        2u16,
+    )?
+
+    // PlaceObject v1 with matrix + RGB cxform
+    w.tags.write_place_object(PlaceObjectSpec {
+        version: 1u8,
+        action: .Place { character_id: 1u16 },
+        depth: 1u16,
+        matrix: .Some(Matrix.translate(200i32, 400i32)),
+        color_transform: .Some(ColorTransform {
+            r_mult: Fixed8.from_bits(200i16),
+            g_mult: Fixed8.one(),
+            b_mult: Fixed8.one(),
+            a_mult: Fixed8.one(),
+            r_add: 10i16,
+            g_add: 0i16,
+            b_add: 0i16,
+            a_add: 0i16,
+        }),
+        ratio: .None,
+        name: .None,
+        clip_depth: .None,
+        class_name: .None,
+        blend_mode: .None,
+        is_bitmap_cached: .None,
+        is_visible: .None,
+        background_color: .None,
+        has_image: false,
+        filters: Vec.new(),
+    })?
+
+    // PlaceObject2 with Modify + ratio + name + clip_depth
+    w.tags.write_place_object(PlaceObjectSpec {
+        version: 2u8,
+        action: .Replace { character_id: 2u16 },
+        depth: 5u16,
+        matrix: .Some(Matrix.scale(Fixed16.from_f64(1.5), Fixed16.from_f64(1.5))),
+        color_transform: .Some(ColorTransform.identity()),
+        ratio: .Some(32768u16),
+        name: .Some(std.bytes.of_str("hero_inst")),
+        clip_depth: .Some(10u16),
+        class_name: .None,
+        blend_mode: .None,
+        is_bitmap_cached: .None,
+        is_visible: .None,
+        background_color: .None,
+        has_image: false,
+        filters: Vec.new(),
+    })?
+
+    // PlaceObject3 with class_name, filters (DropShadow + Blur + Glow + Bevel), BlendMode.Multiply,
+    // is_bitmap_cached, is_visible, and opaque background color
+    let filters: Vec<FilterSpec> = Vec.new()
+    filters.push(.DropShadow {
+        color: Color.rgba(0u8, 0u8, 0u8, 160u8),
+        blur_x: Fixed16.from_int(8i32),
+        blur_y: Fixed16.from_int(8i32),
+        angle: Fixed16.from_f64(0.785),
+        distance: Fixed16.from_int(4i32),
+        strength: Fixed8.one(),
+        flags: 0x22u8,
+    })
+    filters.push(.Blur {
+        blur_x: Fixed16.from_int(4i32),
+        blur_y: Fixed16.from_int(6i32),
+        flags: 0x18u8, // 3 passes
+    })
+    filters.push(.Glow {
+        color: Color.rgba(0u8, 200u8, 255u8, 255u8),
+        blur_x: Fixed16.from_int(12i32),
+        blur_y: Fixed16.from_int(12i32),
+        strength: Fixed8.from_int(2i16),
+        flags: 0x21u8,
+    })
+    filters.push(.Bevel {
+        highlight_color: Color.white(),
+        shadow_color: Color.black(),
+        blur_x: Fixed16.from_int(5i32),
+        blur_y: Fixed16.from_int(5i32),
+        angle: Fixed16.from_f64(0.785),
+        distance: Fixed16.from_int(3i32),
+        strength: Fixed8.one(),
+        flags: 0x31u8,
+    })
+    w.tags.write_place_object(PlaceObjectSpec {
+        version: 3u8,
+        action: .Place { character_id: 3u16 },
+        depth: 7u16,
+        matrix: .Some(Matrix.translate(600i32, 800i32)),
+        color_transform: .None,
+        ratio: .None,
+        name: .Some(std.bytes.of_str("fx_layer")),
+        clip_depth: .None,
+        class_name: .Some(std.bytes.of_str("com.fx.GlowBox")),
+        blend_mode: .Some(.Multiply),
+        is_bitmap_cached: .Some(true),
+        is_visible: .Some(false),
+        background_color: .Some(Color.rgba(12u8, 34u8, 56u8, 255u8)),
+        has_image: true,
+        filters,
+    })?
+
+    w.tags.write_remove_object(RemoveObject { depth: 1u16, has_character_id: true, character_id: 1u16 })?
+    w.tags.write_remove_object(RemoveObject { depth: 5u16, has_character_id: false, character_id: 0u16 })?
+    w.tags.write_show_frame()?
+
+    let swf_bytes: Vec<u8> = w.finish()?
+    let doc: SwfDocument = parse_swf(swf_bytes.view_of())?
+    assert doc.tags.len() == 6u64
+
+    match doc.tags.get_view(0u64) ?? { assert false; return } {
+        .PlaceObject { place } => {
+            assert place.view.version == 1u8
+            assert place.view.action == .Place { character_id: 1u16 }
+            assert place.view.depth == 1u16 && place.view.matrix.tx == 200i32
+            assert place.view.has_color_transform && place.view.color_transform.r_add == 10i16
+        }
+        _ => assert false,
+    }
+    match doc.tags.get_view(1u64) ?? { assert false; return } {
+        .PlaceObject { place } => {
+            assert place.view.version == 2u8
+            assert place.view.action == .Replace { character_id: 2u16 }
+            assert place.view.has_ratio && place.view.ratio == 32768u16
+            assert place.view.has_clip_depth && place.view.clip_depth == 10u16
+            assert place.name.len() == 9u64
+        }
+        _ => assert false,
+    }
+    match doc.tags.get_view(2u64) ?? { assert false; return } {
+        .PlaceObject { place } => {
+            assert place.view.version == 3u8
+            assert place.view.has_blend_mode && place.view.blend_mode == .Multiply
+            assert place.view.has_bitmap_cache && place.view.is_bitmap_cached
+            assert place.view.has_visible && !place.view.is_visible
+            assert place.view.has_background_color && place.view.background_color == Color.rgba(12u8, 34u8, 56u8, 255u8)
+            assert place.class_name.len() == 14u64
+            assert place.filters.len() == 4u64
+            assert place.filters[0u64].kind == .DropShadow
+            assert place.filters[1u64].kind == .Blur && place.filters[1u64].blur_y == Fixed16.from_int(6i32)
+            assert place.filters[2u64].kind == .Glow
+            assert place.filters[3u64].kind == .Bevel && place.filters[3u64].color == Color.white()
+        }
+        _ => assert false,
+    }
+    match doc.tags.get_view(3u64) ?? { assert false; return } {
+        .RemoveObject { remove } => {
+            assert remove.has_character_id && remove.character_id == 1u16 && remove.depth == 1u16
+        }
+        _ => assert false,
+    }
+    match doc.tags.get_view(4u64) ?? { assert false; return } {
+        .RemoveObject { remove } => {
+            assert !remove.has_character_id && remove.depth == 5u16
+        }
+        _ => assert false,
+    }
+}
+
+test "place_object3_ruffle_7098_and_clip_actions_and_advanced_filters" {
+    // Upstream Ruffle `read::tests::read_incorrect_place_object_3` (issue #7098):
+    // Tag header [0x88, 0x11] -> PlaceObject3 (70), len = 8; payload omits is_bitmap_cached u8!
+    let raw_tag_bytes: [u8; 10] = [0x88u8, 0x11u8, 0x06u8, 0x04u8, 0x01u8, 0x00u8, 0xA1u8, 0x00u8, 0x02u8, 0x00u8]
+    let it: RawTagIter = RawTagIter.from_slice(raw_tag_bytes)
+    let .Some(rt) = it.next(raw_tag_bytes)? else { assert false; return }
+    assert rt.code == TAG_PLACE_OBJECT3 && rt.data_len == 8u64
+    let pv: PlaceObjectView = parse_place_object3(rt.payload(raw_tag_bytes), 13u8)?
+    assert pv.action == .Place { character_id: 161u16 }
+    assert pv.depth == 1u16
+    assert pv.has_matrix && pv.matrix == Matrix.identity()
+    assert pv.has_bitmap_cache && pv.is_bitmap_cached
+
+    // PlaceObject2 with ClipActions (SWF v6+ 32-bit event flags, including KEY_PRESS)
+    let ca_payload: Vec<u8> = Vec.new()
+    ca_payload.push((PLACE_FLAG_HAS_CHARACTER | PLACE_FLAG_HAS_CLIP_ACTIONS).to_u8())
+    push_u16_le(mut ca_payload, 3u16) // depth
+    push_u16_le(mut ca_payload, 42u16) // character_id
+    push_u16_le(mut ca_payload, 0u16) // reserved
+    push_u32_le(mut ca_payload, 1u32 | CLIP_EVENT_KEY_PRESS) // all_event_flags
+    // Record 1: KEY_PRESS with key_code = 13 + 3 bytes action_data -> length = 4
+    push_u32_le(mut ca_payload, CLIP_EVENT_KEY_PRESS)
+    push_u32_le(mut ca_payload, 4u32)
+    ca_payload.push(13u8)
+    ca_payload.push(0x96u8)
+    ca_payload.push(0x00u8)
+    ca_payload.push(0x00u8)
+    // End of clip actions (u32 == 0)
+    push_u32_le(mut ca_payload, 0u32)
+
+    let pv2: PlaceObjectView = parse_place_object2(ca_payload.view_of(), 9u8)?
+    assert pv2.has_clip_actions
+    let cait: ClipActionIter = ClipActionIter.parse(ca_payload.view_of(), pv2.clip_actions_span, 9u8)?
+    assert cait.all_event_flags == (1u32 | CLIP_EVENT_KEY_PRESS)
+    let .Some(rec) = cait.next(ca_payload.view_of())? else { assert false; return }
+    assert rec.has_key_code && rec.key_code == 13u8 && rec.action_data.len == 3u64
+    assert cait.next(ca_payload.view_of())? is .None
+
+    // ColorMatrixFilter (id=6, 80B) + ConvolutionFilter (id=5, 3x3) + GradientGlow (id=4, 2 stops)
+    let fbuf: Vec<u8> = Vec.new()
+    // ColorMatrix (id=6)
+    fbuf.push(6u8)
+    let ci: u64 = 0u64
+    while ci < 20u64 {
+        push_u32_le(mut fbuf, 0x3F80_0000u32) // 1.0f32
+        ci += 1u64
+    }
+    // Convolution (id=5): 2x2
+    fbuf.push(5u8)
+    fbuf.push(2u8)
+    fbuf.push(2u8)
+    push_u32_le(mut fbuf, 0x3F80_0000u32) // divisor
+    push_u32_le(mut fbuf, 0u32) // bias
+    let mi: u64 = 0u64
+    while mi < 4u64 {
+        push_u32_le(mut fbuf, 0x3E80_0000u32) // 0.25f32
+        mi += 1u64
+    }
+    write_rgba(mut fbuf, Color.rgba(0u8, 0u8, 0u8, 0u8))
+    fbuf.push(0x03u8) // clamp + preserve_alpha
+    // GradientGlow (id=4): 2 stops
+    fbuf.push(4u8)
+    fbuf.push(2u8)
+    write_rgba(mut fbuf, Color.rgba(255u8, 0u8, 0u8, 255u8))
+    write_rgba(mut fbuf, Color.rgba(0u8, 0u8, 255u8, 255u8))
+    fbuf.push(0u8)
+    fbuf.push(255u8)
+    push_i32_le(mut fbuf, Fixed16.from_int(4i32).raw)
+    push_i32_le(mut fbuf, Fixed16.from_int(4i32).raw)
+    push_i32_le(mut fbuf, 0i32)
+    push_i32_le(mut fbuf, Fixed16.from_int(2i32).raw)
+    push_i16_le(mut fbuf, Fixed8.one().raw)
+    fbuf.push(0x21u8)
+
+    let fit: FilterIter = FilterIter.new(ByteSpan.new(0u64, fbuf.len()), 3u8)
+    let .Some(fv0) = fit.next(fbuf.view_of())? else { assert false; return }
+    assert fv0.kind == .ColorMatrix && fv0.count == 20u16 && fv0.data_span.len == 80u64
+    let .Some(fv1) = fit.next(fbuf.view_of())? else { assert false; return }
+    assert fv1.kind == .Convolution && fv1.cols == 2u8 && fv1.rows == 2u8 && fv1.count == 4u16
+    let .Some(fv2) = fit.next(fbuf.view_of())? else { assert false; return }
+    assert fv2.kind == .GradientGlow && fv2.count == 2u16 && fv2.data_span.len == 10u64
+    assert fit.next(fbuf.view_of())? is .None
+}
+
+test "define_shape_2_and_3_radial_gradient_bitmap_smoothing_and_edge_limits" {
+    // DefineShape2 in SWF v7 (bitmap smoothing disabled below SWF8) + RadialGradient
+    let fills: Vec<FillStyle> = Vec.new()
+    let rstops: Vec<GradientRecord> = Vec.new()
+    rstops.push(GradientRecord { ratio: 0u8, color: Color.rgb(255u8, 255u8, 255u8) })
+    rstops.push(GradientRecord { ratio: 255u8, color: Color.rgb(0u8, 0u8, 0u8) })
+    fills.push(.RadialGradient {
+        gradient: Gradient {
+            matrix: Matrix.scale(Fixed16.from_f64(0.25), Fixed16.from_f64(0.25)),
+            spread: .Pad,
+            interpolation: .Rgb,
+            records: rstops,
+        },
+    })
+    fills.push(.Bitmap { id: 5u16, matrix: Matrix.identity(), is_smoothed: true, is_repeating: true })
+    let lines: Vec<LineStyle> = Vec.new()
+    lines.push(LineStyle.solid(20u16, Color.rgb(100u8, 100u8, 100u8)))
+    let recs: Vec<ShapeRecord> = Vec.new()
+    recs.push(.StraightEdge { dx: 65535i32, dy: -65536i32 }) // max 17-bit signed delta!
+
+    let w7: SwfWriter = SwfWriter.new(.None, 7u8, Rectangle.zero(), Fixed8.one(), 1u16)?
+    w7.tags.write_define_shape(Shape {
+        version: 2u8,
+        id: 7u16,
+        shape_bounds: Rectangle.zero(),
+        edge_bounds: Rectangle.zero(),
+        flags: SHAPE_FLAG_HAS_NON_SCALING_STROKES,
+        styles: ShapeStyles { fill_styles: fills, line_styles: lines },
+        records: recs,
+    })?
+    let b7: Vec<u8> = w7.finish()?
+    let doc7: SwfDocument = parse_swf(b7.view_of())?
+    match doc7.tags.get_view(0u64) ?? { assert false; return } {
+        .DefineShape { shape } => {
+            assert shape.version == 2u8 && shape.styles.fill_styles.len() == 2u64
+            match shape.styles.fill_styles.get_view(0u64) ?? { assert false; return } {
+                .RadialGradient { gradient } => assert gradient.records.len() == 2u64,
+                _ => assert false,
+            }
+            match shape.styles.fill_styles.get_view(1u64) ?? { assert false; return } {
+                // SWF7 bitmap fill always parses is_smoothed = false per Flash/Ruffle
+                .Bitmap { id, is_smoothed, is_repeating, .. } => {
+                    assert id == 5u16 && !is_smoothed && is_repeating
+                }
+                _ => assert false,
+            }
+            match shape.records.get_view(0u64) ?? { assert false; return } {
+                .StraightEdge { dx, dy } => assert dx == 65535i32 && dy == -65536i32,
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+
+    // Out-of-range edge delta (65536 requires 18 bits > 17-bit SWF max) fails cleanly in writer
+    let bad_recs: Vec<ShapeRecord> = Vec.new()
+    bad_recs.push(.StraightEdge { dx: 65536i32, dy: 0i32 })
+    let tb: TagBuffer = TagBuffer.new(10u8)
+    let bad_res: Result<(), SwfError> = try tb.write_define_shape(Shape {
+        version: 4u8,
+        id: 1u16,
+        shape_bounds: Rectangle.zero(),
+        edge_bounds: Rectangle.zero(),
+        flags: 0u8,
+        styles: ShapeStyles { fill_styles: Vec.new(), line_styles: Vec.new() },
+        records: bad_recs,
+    })
+    assert bad_res is .Err(.InvalidWriterInput)
+}
+
+test "line_style2_reserved_bits_normalization_and_shape_limits" {
+    // LineStyle2 with reserved join (0b11<<4), start_cap (0b11<<6), end_cap (0b11<<8) normalizes to Round (0)
+    let raw_ls: [u8; 8] = [
+        40u8, 0u8, // width = 40 twips
+        0xF0u8, 0x03u8, // join=3 (0x30), start_cap=3 (0xC0), end_cap=3 (0x300)
+        0x10u8, 0x20u8, 0x30u8, 0xFFu8, // RGBA
+    ]
+    let (lv, next) = parse_line_style_at(raw_ls, 0u64, 8u64, 4u8, 19u8)?
+    assert next == 8u64
+    assert lv.width == 40u16
+    assert lv.join_code() == 0u8
+    assert lv.start_cap() == .Round
+    assert lv.end_cap() == .Round
+    assert lv.allow_close() && lv.allow_scale_x() && lv.allow_scale_y() && !lv.is_pixel_hinted()
+
+    // Invalid FillStyle type byte 0x77 fails with InvalidFillStyle
+    let bad_fs: [u8; 4] = [0x77u8, 0u8, 0u8, 0u8]
+    assert (try parse_fill_style_at(bad_fs, 0u64, 4u64, 4u8, 19u8)) is .Err(.InvalidFillStyle { style_type: 0x77u8 })
+}
+
+test "place_object_v5_clip_actions_v3_has_image_class_and_v4_amf" {
+    // PlaceObject2 in SWF v5 uses 16-bit ClipEventFlags
+    let v5: Vec<u8> = Vec.new()
+    v5.push((PLACE_FLAG_MOVE | PLACE_FLAG_HAS_CLIP_ACTIONS).to_u8())
+    push_u16_le(mut v5, 2u16) // depth
+    push_u16_le(mut v5, 0u16) // reserved
+    push_u16_le(mut v5, 0x0001u16) // all_event_flags (LOAD)
+    push_u16_le(mut v5, 0x0001u16) // record event LOAD
+    push_u32_le(mut v5, 2u32) // action_len
+    v5.push(0x07u8)
+    v5.push(0x00u8)
+    push_u16_le(mut v5, 0u16) // end flags (2B in SWF5)
+
+    let pv5: PlaceObjectView = parse_place_object2(v5.view_of(), 5u8)?
+    assert pv5.action == .Modify && pv5.has_clip_actions
+    let cit: ClipActionIter = ClipActionIter.parse(v5.view_of(), pv5.clip_actions_span, 5u8)?
+    assert cit.all_event_flags == 1u32
+    let .Some(ca) = cit.next(v5.view_of())? else { assert false; return }
+    assert ca.events == 1u32 && !ca.has_key_code && ca.action_data.len == 2u64
+    assert cit.next(v5.view_of())? is .None
+
+    // PlaceObject3 with HAS_IMAGE and !HAS_CHARACTER parses class_name even without HAS_CLASS_NAME
+    let v3: Vec<u8> = Vec.new()
+    push_u16_le(mut v3, PLACE_FLAG_HAS_IMAGE)
+    push_u16_le(mut v3, 9u16) // depth
+    push_cstr_bytes(mut v3, std.bytes.of_str("ImgClass").view_of())
+    let pv3: PlaceObjectView = parse_place_object3(v3.view_of(), 10u8)?
+    assert pv3.has_image && pv3.has_class_name && pv3.class_name.len == 8u64 && pv3.action == .None
+
+    // PlaceObject4 trailing AMF payload
+    let v4: Vec<u8> = Vec.new()
+    push_u16_le(mut v4, PLACE_FLAG_HAS_CHARACTER)
+    push_u16_le(mut v4, 12u16) // depth
+    push_u16_le(mut v4, 55u16) // char_id
+    v4.push(0x0Au8)
+    v4.push(0x0Bu8)
+    v4.push(0x0Cu8)
+    let pv4: PlaceObjectView = parse_place_object_v(v4.view_of(), 4u8, 19u8)?
+    assert pv4.version == 4u8 && pv4.action == .Place { character_id: 55u16 } && pv4.amf_data.len == 3u64
+}
+
+test "blend_mode_all_14_variants_round_trip" {
+    let codes: [u8; 14] = [0u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8]
+    let i: u64 = 0u64
+    while i < 14u64 {
+        let bm: BlendMode = BlendMode.from_u8(codes[i])?
+        assert bm.to_u8() == codes[i]
+        i += 1u64
+    }
+}

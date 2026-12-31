@@ -1,0 +1,733 @@
+/// Display list tag parsers (`PlaceObject`, `PlaceObject2`, `PlaceObject3`,
+/// `PlaceObject4`, `RemoveObject`, `RemoveObject2`), `BlendMode`, `Filter`s
+/// (all 8 Flash filter types), and `ClipActions`.
+///
+/// All primary readers (`parse_place_object1/2/3`, `parse_remove_object1/2`,
+/// `FilterIter`, `ClipActionIter`) are 100% zero-allocation (`@budget(max_heap_allocs: 0)`).
+namespace swf_flash
+
+// ---------------------------------------------------------------------------
+// PlaceObject Flags, Action, BlendMode, RemoveObject
+// ---------------------------------------------------------------------------
+
+pub const PLACE_FLAG_MOVE: u16 = 0x0001u16
+pub const PLACE_FLAG_HAS_CHARACTER: u16 = 0x0002u16
+pub const PLACE_FLAG_HAS_MATRIX: u16 = 0x0004u16
+pub const PLACE_FLAG_HAS_COLOR_TRANSFORM: u16 = 0x0008u16
+pub const PLACE_FLAG_HAS_RATIO: u16 = 0x0010u16
+pub const PLACE_FLAG_HAS_NAME: u16 = 0x0020u16
+pub const PLACE_FLAG_HAS_CLIP_DEPTH: u16 = 0x0040u16
+pub const PLACE_FLAG_HAS_CLIP_ACTIONS: u16 = 0x0080u16
+pub const PLACE_FLAG_HAS_FILTER_LIST: u16 = 0x0100u16
+pub const PLACE_FLAG_HAS_BLEND_MODE: u16 = 0x0200u16
+pub const PLACE_FLAG_HAS_CACHE_AS_BITMAP: u16 = 0x0400u16
+pub const PLACE_FLAG_HAS_CLASS_NAME: u16 = 0x0800u16
+pub const PLACE_FLAG_HAS_IMAGE: u16 = 0x1000u16
+pub const PLACE_FLAG_HAS_VISIBLE: u16 = 0x2000u16
+pub const PLACE_FLAG_OPAQUE_BACKGROUND: u16 = 0x4000u16
+
+/// ClipEventFlag bit for `keyPress` (bit 17; adds 1-byte `key_code` before `action_data`).
+pub const CLIP_EVENT_KEY_PRESS: u32 = 1u32 << 17u32
+
+/// Action performed by a `PlaceObject*` tag at `depth`.
+@derive(Copy, Eq, Show)
+pub enum PlaceAction {
+    Place { pub character_id: u16 }
+    Modify
+    Replace { pub character_id: u16 }
+    None
+}
+
+/// SWF `PlaceObject3` blend modes (`0` and `1` both map to `Normal`, matching Flash & Ruffle).
+@derive(Copy, Eq, Show)
+pub enum BlendMode {
+    Normal
+    Layer
+    Multiply
+    Screen
+    Lighten
+    Darken
+    Difference
+    Add
+    Subtract
+    Invert
+    Alpha
+    Erase
+    Overlay
+    HardLight
+}
+
+/// Decode a `BlendMode` from its wire `u8` value.
+pub fn BlendMode.from_u8(n: u8) -> BlendMode fails { SwfError } {
+    match n {
+        0u8 | 1u8 => .Normal,
+        2u8 => .Layer,
+        3u8 => .Multiply,
+        4u8 => .Screen,
+        5u8 => .Lighten,
+        6u8 => .Darken,
+        7u8 => .Difference,
+        8u8 => .Add,
+        9u8 => .Subtract,
+        10u8 => .Invert,
+        11u8 => .Alpha,
+        12u8 => .Erase,
+        13u8 => .Overlay,
+        14u8 => .HardLight,
+        _ => fail .InvalidBlendMode { mode: n },
+    }
+}
+
+/// Convert `BlendMode` to its canonical SWF wire `u8` value (`Normal -> 0`).
+pub fn BlendMode.to_u8(m: BlendMode) -> u8 {
+    match m {
+        .Normal => 0u8,
+        .Layer => 2u8,
+        .Multiply => 3u8,
+        .Screen => 4u8,
+        .Lighten => 5u8,
+        .Darken => 6u8,
+        .Difference => 7u8,
+        .Add => 8u8,
+        .Subtract => 9u8,
+        .Invert => 10u8,
+        .Alpha => 11u8,
+        .Erase => 12u8,
+        .Overlay => 13u8,
+        .HardLight => 14u8,
+    }
+}
+
+/// Parsed `RemoveObject` (Tag 5, `has_character_id = true`) or `RemoveObject2` (Tag 28).
+@derive(Copy, Eq, Show)
+pub struct RemoveObject {
+    pub depth: u16
+    pub has_character_id: bool
+    pub character_id: u16
+}
+
+/// Parse `RemoveObject` (Tag 5: `character_id: u16`, `depth: u16`). Zero heap allocations.
+pub fn parse_remove_object1(payload: [u8]) -> RemoveObject fails { SwfError } {
+    let (character_id, p1) = read_u16_le_at(payload, 0u64, payload.len())?
+    let (depth, _) = read_u16_le_at(payload, p1, payload.len())?
+    RemoveObject { depth, has_character_id: true, character_id }
+}
+
+/// Parse `RemoveObject2` (Tag 28: `depth: u16`). Zero heap allocations.
+pub fn parse_remove_object2(payload: [u8]) -> RemoveObject fails { SwfError } {
+    let (depth, _) = read_u16_le_at(payload, 0u64, payload.len())?
+    RemoveObject { depth, has_character_id: false, character_id: 0u16 }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Filters (PlaceObject3 FilterList, IDs 0..=7)
+// ---------------------------------------------------------------------------
+
+/// Filter type discriminant matching SWF19 `FILTER.FilterID`.
+@derive(Copy, Eq, Show)
+pub enum FilterKind {
+    DropShadow
+    Blur
+    Glow
+    Bevel
+    GradientGlow
+    Convolution
+    ColorMatrix
+    GradientBevel
+}
+
+/// Zero-allocation parsed filter record (for `Gradient*`, `Convolution`, and `ColorMatrix`,
+/// variable-length or 80-byte payloads are exposed as validated `ByteSpan`s into the tag slice).
+@derive(Copy, Eq, Show)
+pub struct FilterView {
+    pub kind: FilterKind
+    pub color: Color
+    pub shadow_color: Color
+    pub blur_x: Fixed16
+    pub blur_y: Fixed16
+    pub angle: Fixed16
+    pub distance: Fixed16
+    pub strength: Fixed8
+    pub flags: u8
+    pub cols: u8
+    pub rows: u8
+    pub divisor_bits: u32
+    pub bias_bits: u32
+    /// Number of gradient stops (GradientGlow/GradientBevel) or matrix entries (Convolution/ColorMatrix).
+    pub count: u16
+    /// Byte span in the tag payload for gradient colors+ratios or `f32` matrix entries.
+    pub data_span: ByteSpan
+}
+
+/// Zero-allocation iterator over a `PlaceObject3` filter list.
+@derive(Copy, Eq, Show)
+pub struct FilterIter {
+    pub pos: u64
+    pub end: u64
+    pub remaining: u8
+}
+
+/// Construct a `FilterIter` over `span` with `count` filters.
+@inline(always)
+pub fn FilterIter.new(span: ByteSpan, count: u8) -> FilterIter {
+    FilterIter { pos: span.start, end: span.end(), remaining: count }
+}
+
+/// Parse one filter starting at `pos` within `end`, returning `(FilterView, next_pos)`.
+pub fn parse_filter_at(data: [u8], pos: u64, end: u64) -> (FilterView, u64) fails { SwfError } {
+    let (fid, p) = read_u8_at(data, pos, end)?
+    let zero_c: Color = Color.rgba(0u8, 0u8, 0u8, 0u8)
+    let fz16: Fixed16 = Fixed16.zero()
+    let fz8: Fixed8 = Fixed8.zero()
+
+    if fid == 0u8 {
+        // DropShadowFilter: RGBA(4) + BlurX(4) + BlurY(4) + Angle(4) + Distance(4) + Strength(2) + Flags(1) = 23B
+        let (color, p1) = read_rgba_at(data, p, end)?
+        let (bx, p2) = read_i32_le_at(data, p1, end)?
+        let (by, p3) = read_i32_le_at(data, p2, end)?
+        let (ang, p4) = read_i32_le_at(data, p3, end)?
+        let (dist, p5) = read_i32_le_at(data, p4, end)?
+        let (strn, p6) = read_i16_le_at(data, p5, end)?
+        let (fl, p7) = read_u8_at(data, p6, end)?
+        return (
+            FilterView {
+                kind: .DropShadow, color, shadow_color: zero_c,
+                blur_x: Fixed16.from_bits(bx), blur_y: Fixed16.from_bits(by),
+                angle: Fixed16.from_bits(ang), distance: Fixed16.from_bits(dist),
+                strength: Fixed8.from_bits(strn), flags: fl,
+                cols: 0u8, rows: 0u8, divisor_bits: 0u32, bias_bits: 0u32,
+                count: 0u16, data_span: ByteSpan.empty(),
+            },
+            p7,
+        )
+    }
+    if fid == 1u8 {
+        // BlurFilter: BlurX(4) + BlurY(4) + Flags(1) = 9B
+        let (bx, p1) = read_i32_le_at(data, p, end)?
+        let (by, p2) = read_i32_le_at(data, p1, end)?
+        let (fl, p3) = read_u8_at(data, p2, end)?
+        return (
+            FilterView {
+                kind: .Blur, color: zero_c, shadow_color: zero_c,
+                blur_x: Fixed16.from_bits(bx), blur_y: Fixed16.from_bits(by),
+                angle: fz16, distance: fz16, strength: fz8, flags: fl,
+                cols: 0u8, rows: 0u8, divisor_bits: 0u32, bias_bits: 0u32,
+                count: 0u16, data_span: ByteSpan.empty(),
+            },
+            p3,
+        )
+    }
+    if fid == 2u8 {
+        // GlowFilter: RGBA(4) + BlurX(4) + BlurY(4) + Strength(2) + Flags(1) = 15B
+        let (color, p1) = read_rgba_at(data, p, end)?
+        let (bx, p2) = read_i32_le_at(data, p1, end)?
+        let (by, p3) = read_i32_le_at(data, p2, end)?
+        let (strn, p4) = read_i16_le_at(data, p3, end)?
+        let (fl, p5) = read_u8_at(data, p4, end)?
+        return (
+            FilterView {
+                kind: .Glow, color, shadow_color: zero_c,
+                blur_x: Fixed16.from_bits(bx), blur_y: Fixed16.from_bits(by),
+                angle: fz16, distance: fz16, strength: Fixed8.from_bits(strn), flags: fl,
+                cols: 0u8, rows: 0u8, divisor_bits: 0u32, bias_bits: 0u32,
+                count: 0u16, data_span: ByteSpan.empty(),
+            },
+            p5,
+        )
+    }
+    if fid == 3u8 {
+        // BevelFilter: HighlightRGBA(4) + ShadowRGBA(4) + BlurX(4) + BlurY(4) + Angle(4) + Dist(4) + Str(2) + Flags(1) = 27B
+        let (highlight, p1) = read_rgba_at(data, p, end)?
+        let (shadow, p2) = read_rgba_at(data, p1, end)?
+        let (bx, p3) = read_i32_le_at(data, p2, end)?
+        let (by, p4) = read_i32_le_at(data, p3, end)?
+        let (ang, p5) = read_i32_le_at(data, p4, end)?
+        let (dist, p6) = read_i32_le_at(data, p5, end)?
+        let (strn, p7) = read_i16_le_at(data, p6, end)?
+        let (fl, p8) = read_u8_at(data, p7, end)?
+        return (
+            FilterView {
+                kind: .Bevel, color: highlight, shadow_color: shadow,
+                blur_x: Fixed16.from_bits(bx), blur_y: Fixed16.from_bits(by),
+                angle: Fixed16.from_bits(ang), distance: Fixed16.from_bits(dist),
+                strength: Fixed8.from_bits(strn), flags: fl,
+                cols: 0u8, rows: 0u8, divisor_bits: 0u32, bias_bits: 0u32,
+                count: 0u16, data_span: ByteSpan.empty(),
+            },
+            p8,
+        )
+    }
+    if fid == 4u8 || fid == 7u8 {
+        // GradientGlow (4) / GradientBevel (7): NumColors(1) + RGBA*N + Ratio*N + BlurX(4)+BlurY(4)+Angle(4)+Dist(4)+Str(2)+Flags(1)
+        let (nc, p1) = read_u8_at(data, p, end)?
+        let table_bytes: u64 = nc.to_u64() * 5u64
+        ensure_avail(p1, end, table_bytes)?
+        let p2: u64 = p1 + table_bytes
+        let (bx, p3) = read_i32_le_at(data, p2, end)?
+        let (by, p4) = read_i32_le_at(data, p3, end)?
+        let (ang, p5) = read_i32_le_at(data, p4, end)?
+        let (dist, p6) = read_i32_le_at(data, p5, end)?
+        let (strn, p7) = read_i16_le_at(data, p6, end)?
+        let (fl, p8) = read_u8_at(data, p7, end)?
+        let kind: FilterKind = if fid == 4u8 { .GradientGlow } else { .GradientBevel }
+        return (
+            FilterView {
+                kind, color: zero_c, shadow_color: zero_c,
+                blur_x: Fixed16.from_bits(bx), blur_y: Fixed16.from_bits(by),
+                angle: Fixed16.from_bits(ang), distance: Fixed16.from_bits(dist),
+                strength: Fixed8.from_bits(strn), flags: fl,
+                cols: 0u8, rows: 0u8, divisor_bits: 0u32, bias_bits: 0u32,
+                count: nc.to_u16(), data_span: ByteSpan.new(p1, table_bytes),
+            },
+            p8,
+        )
+    }
+    if fid == 5u8 {
+        // ConvolutionFilter: Cols(1) + Rows(1) + Divisor(f32) + Bias(f32) + Matrix(Cols*Rows*f32) + DefaultRGBA(4) + Flags(1)
+        let (cols, p1) = read_u8_at(data, p, end)?
+        let (rows, p2) = read_u8_at(data, p1, end)?
+        let (div_bits, p3) = read_u32_le_at(data, p2, end)?
+        let (bias_bits, p4) = read_u32_le_at(data, p3, end)?
+        let entries: u64 = cols.to_u64() * rows.to_u64()
+        let mat_bytes: u64 = entries * 4u64
+        ensure_avail(p4, end, mat_bytes)?
+        let p5: u64 = p4 + mat_bytes
+        let (def_col, p6) = read_rgba_at(data, p5, end)?
+        let (fl, p7) = read_u8_at(data, p6, end)?
+        return (
+            FilterView {
+                kind: .Convolution, color: def_col, shadow_color: zero_c,
+                blur_x: fz16, blur_y: fz16, angle: fz16, distance: fz16,
+                strength: fz8, flags: fl,
+                cols, rows, divisor_bits: div_bits, bias_bits,
+                count: entries.to_u16(), data_span: ByteSpan.new(p4, mat_bytes),
+            },
+            p7,
+        )
+    }
+    if fid == 6u8 {
+        // ColorMatrixFilter: 20 x f32 LE (80 bytes)
+        ensure_avail(p, end, 80u64)?
+        return (
+            FilterView {
+                kind: .ColorMatrix, color: zero_c, shadow_color: zero_c,
+                blur_x: fz16, blur_y: fz16, angle: fz16, distance: fz16,
+                strength: fz8, flags: 0u8,
+                cols: 5u8, rows: 4u8, divisor_bits: 0u32, bias_bits: 0u32,
+                count: 20u16, data_span: ByteSpan.new(p, 80u64),
+            },
+            p + 80u64,
+        )
+    }
+    fail .InvalidFilterType { filter_type: fid }
+}
+
+/// Yield the next `FilterView` from `it` with 0 heap allocations.
+pub fn FilterIter.next(mut it: FilterIter, data: [u8]) -> Option<FilterView> fails { SwfError } {
+    if it.remaining == 0u8 {
+        return .None
+    }
+    let (fv, next_pos) = parse_filter_at(data, it.pos, it.end)?
+    it.pos = next_pos
+    it.remaining -= 1u8
+    .Some(fv)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc ClipActions (`PlaceObject2/3` `HAS_CLIP_ACTIONS`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation parsed single `ClipActionRecord`.
+@derive(Copy, Eq, Show)
+pub struct ClipActionView {
+    pub events: u32
+    pub has_key_code: bool
+    pub key_code: u8
+    pub action_data: ByteSpan
+}
+
+/// Zero-allocation iterator over `ClipActions` records.
+@derive(Copy, Eq, Show)
+pub struct ClipActionIter {
+    pub pos: u64
+    pub end: u64
+    pub swf_version: u8
+    pub all_event_flags: u32
+    pub done: bool
+}
+
+priv fn read_clip_event_flags_at(
+    data: [u8],
+    pos: u64,
+    end: u64,
+    swf_version: u8,
+) -> (u32, u64) {
+    if swf_version >= 6u8 {
+        if pos + 4u64 <= end {
+            let v: u32 = data[pos].to_u32()
+                | (data[pos + 1u64].to_u32() << 8u32)
+                | (data[pos + 2u64].to_u32() << 16u32)
+                | (data[pos + 3u64].to_u32() << 24u32)
+            return (v & 0x0007_FFFFu32, pos + 4u64)
+        }
+        return (0u32, end)
+    }
+    if pos + 2u64 <= end {
+        let v: u32 = data[pos].to_u32() | (data[pos + 1u64].to_u32() << 8u32)
+        return (v, pos + 2u64)
+    }
+    (0u32, end)
+}
+
+/// Initialize a `ClipActionIter` over `span` (`Reserved: u16` + `AllEventFlags` + records).
+pub fn ClipActionIter.parse(data: [u8], span: ByteSpan, swf_version: u8) -> ClipActionIter fails { SwfError } {
+    let end: u64 = span.end()
+    let (_, p1) = read_u16_le_at(data, span.start, end)?
+    let (all_flags, p2) = read_clip_event_flags_at(data, p1, end, swf_version)
+    ClipActionIter { pos: p2, end, swf_version, all_event_flags: all_flags, done: false }
+}
+
+/// Yield the next `ClipActionView` with 0 heap allocations.
+pub fn ClipActionIter.next(mut it: ClipActionIter, data: [u8]) -> Option<ClipActionView> fails { SwfError } {
+    if it.done {
+        return .None
+    }
+    let (ev, p1) = read_clip_event_flags_at(data, it.pos, it.end, it.swf_version)
+    if ev == 0u32 {
+        it.pos = p1
+        it.done = true
+        return .None
+    }
+    let (rec_len_u32, p2) = read_u32_le_at(data, p1, it.end)?
+    let rec_len: u64 = rec_len_u32.to_u64()
+    let has_key: bool = (ev & CLIP_EVENT_KEY_PRESS) != 0u32
+    let key_code: u8 = 0u8
+    let p3: u64 = p2
+    if has_key {
+        if rec_len == 0u64 {
+            fail .InvalidTagData { tag_code: TAG_PLACE_OBJECT2 }
+        }
+        let (k, pn) = read_u8_at(data, p3, it.end)?
+        key_code = k
+        p3 = pn
+        rec_len -= 1u64
+    }
+    ensure_avail(p3, it.end, rec_len)?
+    let act_span: ByteSpan = ByteSpan.new(p3, rec_len)
+    it.pos = p3 + rec_len
+    .Some(ClipActionView { events: ev, has_key_code: has_key, key_code, action_data: act_span })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc PlaceObject 1 / 2 / 3 / 4 View
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation parsed representation of `PlaceObject` (v1), `PlaceObject2` (v2),
+/// `PlaceObject3` (v3), and `PlaceObject4` (v4).
+///
+/// Strings (`name`, `class_name`), `filters_span`, `clip_actions_span`, and `amf_data`
+/// are validated byte spans into the tag payload slice passed to the parser.
+@derive(Eq, Show)
+pub struct PlaceObjectView {
+    pub version: u8
+    pub flags: u16
+    pub action: PlaceAction
+    pub depth: u16
+    pub has_matrix: bool
+    pub matrix: Matrix
+    pub has_color_transform: bool
+    pub color_transform: ColorTransform
+    pub has_ratio: bool
+    pub ratio: u16
+    pub has_name: bool
+    pub name: ByteSpan
+    pub has_clip_depth: bool
+    pub clip_depth: u16
+    pub has_class_name: bool
+    pub class_name: ByteSpan
+    pub has_filters: bool
+    pub filter_count: u8
+    pub filters_span: ByteSpan
+    pub has_blend_mode: bool
+    pub blend_mode: BlendMode
+    pub has_bitmap_cache: bool
+    pub is_bitmap_cached: bool
+    pub has_visible: bool
+    pub is_visible: bool
+    pub has_background_color: bool
+    pub background_color: Color
+    pub has_image: bool
+    pub has_clip_actions: bool
+    pub clip_actions_span: ByteSpan
+    pub amf_data: ByteSpan
+}
+
+/// Construct an iterator over the filters attached to a `PlaceObject3` tag.
+@inline(always)
+pub fn PlaceObjectView.filters(p: PlaceObjectView) -> FilterIter {
+    if p.has_filters {
+        FilterIter.new(p.filters_span, p.filter_count)
+    } else {
+        FilterIter.new(ByteSpan.empty(), 0u8)
+    }
+}
+
+/// Parse `PlaceObject` (Tag 4, version 1). Zero heap allocations.
+pub fn parse_place_object1(payload: [u8]) -> PlaceObjectView fails { SwfError } {
+    let end: u64 = payload.len()
+    let (char_id, p1) = read_u16_le_at(payload, 0u64, end)?
+    let (depth, p2) = read_u16_le_at(payload, p1, end)?
+    let (matrix, p3) = read_matrix_at(payload, p2, end)?
+    let has_cx: bool = p3 < end
+    let cx: ColorTransform = ColorTransform.identity()
+    if has_cx {
+        let (parsed_cx, _) = read_color_transform_at(payload, p3, end, false)?
+        cx = parsed_cx
+    }
+    PlaceObjectView {
+        version: 1u8,
+        flags: 0u16,
+        action: .Place { character_id: char_id },
+        depth,
+        has_matrix: true,
+        matrix,
+        has_color_transform: has_cx,
+        color_transform: cx,
+        has_ratio: false,
+        ratio: 0u16,
+        has_name: false,
+        name: ByteSpan.empty(),
+        has_clip_depth: false,
+        clip_depth: 0u16,
+        has_class_name: false,
+        class_name: ByteSpan.empty(),
+        has_filters: false,
+        filter_count: 0u8,
+        filters_span: ByteSpan.empty(),
+        has_blend_mode: false,
+        blend_mode: .Normal,
+        has_bitmap_cache: false,
+        is_bitmap_cached: false,
+        has_visible: false,
+        is_visible: true,
+        has_background_color: false,
+        background_color: Color.rgba(0u8, 0u8, 0u8, 0u8),
+        has_image: false,
+        has_clip_actions: false,
+        clip_actions_span: ByteSpan.empty(),
+        amf_data: ByteSpan.empty(),
+    }
+}
+
+/// Parse `PlaceObject2` (Tag 26), `PlaceObject3` (Tag 70), or `PlaceObject4` (Tag 94).
+/// Zero heap allocations. Matches Ruffle `read_place_object_2_or_3` edge cases (including
+/// `HasImage && !HasCharacter` class name rule and truncated `is_bitmap_cached` in #7098).
+pub fn parse_place_object_v(
+    payload: [u8],
+    place_version: u8,
+    swf_version: u8,
+) -> PlaceObjectView fails { SwfError } {
+    if place_version == 1u8 {
+        return parse_place_object1(payload)?
+    }
+    let end: u64 = payload.len()
+    let p: u64 = 0u64
+    let flags: u16 = 0u16
+    if place_version >= 3u8 {
+        let (f16, pn) = read_u16_le_at(payload, p, end)?
+        flags = f16 & 0x7FFFu16
+        p = pn
+    } else {
+        let (f8, pn) = read_u8_at(payload, p, end)?
+        flags = f8.to_u16()
+        p = pn
+    }
+
+    let (depth, p1) = read_u16_le_at(payload, p, end)?
+    p = p1
+
+    let has_image: bool = (flags & PLACE_FLAG_HAS_IMAGE) != 0u16
+    let has_char: bool = (flags & PLACE_FLAG_HAS_CHARACTER) != 0u16
+    let is_move: bool = (flags & PLACE_FLAG_MOVE) != 0u16
+    let has_class_name: bool = (flags & PLACE_FLAG_HAS_CLASS_NAME) != 0u16 || (has_image && !has_char)
+
+    let class_name: ByteSpan = ByteSpan.empty()
+    if has_class_name {
+        let (cn, pn) = read_cstr_span_at(payload, p, end)?
+        class_name = cn
+        p = pn
+    }
+
+    let action: PlaceAction = if is_move && !has_char {
+        .Modify
+    } else if !is_move && has_char {
+        let (cid, pn) = read_u16_le_at(payload, p, end)?
+        p = pn
+        .Place { character_id: cid }
+    } else if is_move && has_char {
+        let (cid, pn) = read_u16_le_at(payload, p, end)?
+        p = pn
+        .Replace { character_id: cid }
+    } else {
+        .None
+    }
+
+    let has_matrix: bool = (flags & PLACE_FLAG_HAS_MATRIX) != 0u16
+    let matrix: Matrix = Matrix.identity()
+    if has_matrix {
+        let (m, pn) = read_matrix_at(payload, p, end)?
+        matrix = m
+        p = pn
+    }
+
+    let has_cx: bool = (flags & PLACE_FLAG_HAS_COLOR_TRANSFORM) != 0u16
+    let cx: ColorTransform = ColorTransform.identity()
+    if has_cx {
+        let (c, pn) = read_color_transform_at(payload, p, end, true)?
+        cx = c
+        p = pn
+    }
+
+    let has_ratio: bool = (flags & PLACE_FLAG_HAS_RATIO) != 0u16
+    let ratio: u16 = 0u16
+    if has_ratio {
+        let (r, pn) = read_u16_le_at(payload, p, end)?
+        ratio = r
+        p = pn
+    }
+
+    let has_name: bool = (flags & PLACE_FLAG_HAS_NAME) != 0u16
+    let name: ByteSpan = ByteSpan.empty()
+    if has_name {
+        let (nm, pn) = read_cstr_span_at(payload, p, end)?
+        name = nm
+        p = pn
+    }
+
+    let has_clip_depth: bool = (flags & PLACE_FLAG_HAS_CLIP_DEPTH) != 0u16
+    let clip_depth: u16 = 0u16
+    if has_clip_depth {
+        let (cd, pn) = read_u16_le_at(payload, p, end)?
+        clip_depth = cd
+        p = pn
+    }
+
+    let has_filters: bool = (flags & PLACE_FLAG_HAS_FILTER_LIST) != 0u16
+    let filter_count: u8 = 0u8
+    let filters_span: ByteSpan = ByteSpan.empty()
+    if has_filters {
+        let (nf, pn) = read_u8_at(payload, p, end)?
+        filter_count = nf
+        let fstart: u64 = pn
+        let fp: u64 = pn
+        let fi: u8 = 0u8
+        while fi < nf {
+            let (_, fnext) = parse_filter_at(payload, fp, end)?
+            fp = fnext
+            fi += 1u8
+        }
+        filters_span = ByteSpan.new(fstart, fp - fstart)
+        p = fp
+    }
+
+    let has_blend_mode: bool = (flags & PLACE_FLAG_HAS_BLEND_MODE) != 0u16
+    let blend_mode: BlendMode = .Normal
+    if has_blend_mode {
+        let (bm_u8, pn) = read_u8_at(payload, p, end)?
+        blend_mode = BlendMode.from_u8(bm_u8)?
+        p = pn
+    }
+
+    let has_bitmap_cache: bool = (flags & PLACE_FLAG_HAS_CACHE_AS_BITMAP) != 0u16
+    let is_bitmap_cached: bool = false
+    if has_bitmap_cache {
+        // Real-world quirk (Ruffle #7098): some SWFs end tag here without the u8 flag.
+        if p >= end {
+            is_bitmap_cached = true
+        } else {
+            let (cb, pn) = read_u8_at(payload, p, end)?
+            is_bitmap_cached = cb != 0u8
+            p = pn
+        }
+    }
+
+    let has_visible: bool = (flags & PLACE_FLAG_HAS_VISIBLE) != 0u16
+    let is_visible: bool = true
+    if has_visible {
+        let (vb, pn) = read_u8_at(payload, p, end)?
+        is_visible = vb != 0u8
+        p = pn
+    }
+
+    let has_bg: bool = (flags & PLACE_FLAG_OPAQUE_BACKGROUND) != 0u16
+    let bg_color: Color = Color.rgba(0u8, 0u8, 0u8, 0u8)
+    if has_bg {
+        let (bgc, pn) = read_rgba_at(payload, p, end)?
+        bg_color = bgc
+        p = pn
+    }
+
+    let has_clip_actions: bool = (flags & PLACE_FLAG_HAS_CLIP_ACTIONS) != 0u16
+    let clip_actions_span: ByteSpan = ByteSpan.empty()
+    if has_clip_actions {
+        let ca_start: u64 = p
+        let ca_it: ClipActionIter = ClipActionIter.parse(payload, ByteSpan.new(ca_start, end - ca_start), swf_version)?
+        loop {
+            let .Some(_) = ca_it.next(payload)? else { break }
+        }
+        clip_actions_span = ByteSpan.new(ca_start, ca_it.pos - ca_start)
+        p = ca_it.pos
+    }
+
+    let amf_data: ByteSpan = if place_version >= 4u8 && p < end {
+        ByteSpan.new(p, end - p)
+    } else {
+        ByteSpan.empty()
+    }
+
+    PlaceObjectView {
+        version: place_version,
+        flags,
+        action,
+        depth,
+        has_matrix,
+        matrix,
+        has_color_transform: has_cx,
+        color_transform: cx,
+        has_ratio,
+        ratio,
+        has_name,
+        name,
+        has_clip_depth,
+        clip_depth,
+        has_class_name,
+        class_name,
+        has_filters,
+        filter_count,
+        filters_span,
+        has_blend_mode,
+        blend_mode,
+        has_bitmap_cache,
+        is_bitmap_cached,
+        has_visible,
+        is_visible,
+        has_background_color: has_bg,
+        background_color: bg_color,
+        has_image,
+        has_clip_actions,
+        clip_actions_span,
+        amf_data,
+    }
+}
+
+/// Zero-allocation parser for `PlaceObject2` (Tag 26).
+@inline(always)
+pub fn parse_place_object2(payload: [u8], swf_version: u8) -> PlaceObjectView fails { SwfError } {
+    parse_place_object_v(payload, 2u8, swf_version)?
+}
+
+/// Zero-allocation parser for `PlaceObject3` (Tag 70).
+@inline(always)
+pub fn parse_place_object3(payload: [u8], swf_version: u8) -> PlaceObjectView fails { SwfError } {
+    parse_place_object_v(payload, 3u8, swf_version)?
+}

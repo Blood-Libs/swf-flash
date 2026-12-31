@@ -1,0 +1,913 @@
+/// Zero-allocation SWF tag framing (`RawTagIter`), core SWF tag parsers
+/// (control, metadata, sprites, scripts, assets, fonts, edit text), and
+/// high-level owned document parser (`SwfDocument`, `parse_swf`).
+namespace swf_flash
+
+// ---------------------------------------------------------------------------
+// SWF Tag Codes (SWF19)
+// ---------------------------------------------------------------------------
+
+pub const TAG_END: u16 = 0u16
+pub const TAG_SHOW_FRAME: u16 = 1u16
+pub const TAG_DEFINE_SHAPE: u16 = 2u16
+pub const TAG_PLACE_OBJECT: u16 = 4u16
+pub const TAG_REMOVE_OBJECT: u16 = 5u16
+pub const TAG_DEFINE_BITS: u16 = 6u16
+pub const TAG_JPEG_TABLES: u16 = 8u16
+pub const TAG_SET_BACKGROUND_COLOR: u16 = 9u16
+pub const TAG_DO_ACTION: u16 = 12u16
+pub const TAG_DEFINE_FONT_INFO: u16 = 13u16
+pub const TAG_DEFINE_SOUND: u16 = 14u16
+pub const TAG_DEFINE_BITS_LOSSLESS: u16 = 20u16
+pub const TAG_DEFINE_BITS_JPEG2: u16 = 21u16
+pub const TAG_DEFINE_SHAPE2: u16 = 22u16
+pub const TAG_PROTECT: u16 = 24u16
+pub const TAG_PLACE_OBJECT2: u16 = 26u16
+pub const TAG_REMOVE_OBJECT2: u16 = 28u16
+pub const TAG_DEFINE_SHAPE3: u16 = 32u16
+pub const TAG_DEFINE_BITS_LOSSLESS2: u16 = 36u16
+pub const TAG_DEFINE_EDIT_TEXT: u16 = 37u16
+pub const TAG_DEFINE_SPRITE: u16 = 39u16
+pub const TAG_FRAME_LABEL: u16 = 43u16
+pub const TAG_EXPORT_ASSETS: u16 = 56u16
+pub const TAG_DO_INIT_ACTION: u16 = 59u16
+pub const TAG_DEFINE_FONT_INFO2: u16 = 62u16
+pub const TAG_SCRIPT_LIMITS: u16 = 65u16
+pub const TAG_SET_TAB_INDEX: u16 = 66u16
+pub const TAG_FILE_ATTRIBUTES: u16 = 69u16
+pub const TAG_PLACE_OBJECT3: u16 = 70u16
+pub const TAG_DO_ABC: u16 = 72u16
+pub const TAG_SYMBOL_CLASS: u16 = 76u16
+pub const TAG_METADATA: u16 = 77u16
+pub const TAG_DO_ABC2: u16 = 82u16
+pub const TAG_DEFINE_SHAPE4: u16 = 83u16
+pub const TAG_DEFINE_SCENE_AND_FRAME_LABEL_DATA: u16 = 86u16
+pub const TAG_DEFINE_BINARY_DATA: u16 = 87u16
+pub const TAG_PLACE_OBJECT4: u16 = 94u16
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Tag Stream Framing (`RawTag` & `RawTagIter`)
+// ---------------------------------------------------------------------------
+
+/// A single raw SWF tag header + validated payload byte span inside a tag stream buffer.
+@derive(Copy, Eq, Show)
+pub struct RawTag {
+    pub code: u16
+    pub data_start: u64
+    pub data_len: u64
+    pub is_long: bool
+}
+
+/// Borrow the tag's payload slice from `buf`.
+@inline(always)
+pub fn RawTag.payload(t: RawTag, buf: [u8]) -> [u8] {
+    buf[t.data_start..(t.data_start + t.data_len)]
+}
+
+/// Zero-allocation iterator over SWF `RECORDHEADER` tags (short 2B & long 6B).
+@derive(Copy, Eq, Show)
+pub struct RawTagIter {
+    pub pos: u64
+    pub end: u64
+    pub done: bool
+}
+
+/// Construct a `RawTagIter` over `[start, end)`.
+@inline(always)
+pub fn RawTagIter.new(start: u64, end: u64) -> RawTagIter {
+    RawTagIter { pos: start, end, done: false }
+}
+
+/// Construct a `RawTagIter` over an entire tag-stream slice.
+@inline(always)
+pub fn RawTagIter.from_slice(data: [u8]) -> RawTagIter {
+    RawTagIter.new(0u64, data.len())
+}
+
+/// Construct a `RawTagIter` from a parsed `SwfHeader` (works directly on `"FWS"` slices!).
+@inline(always)
+pub fn RawTagIter.from_header(hdr: SwfHeader) -> RawTagIter {
+    RawTagIter.new(hdr.tags_offset, hdr.tags_end)
+}
+
+/// Yield the next `RawTag`, stopping cleanly on `End (0)` (not returned) or EOF.
+/// Zero heap allocations.
+pub fn RawTagIter.next(mut it: RawTagIter, data: [u8]) -> Option<RawTag> fails { SwfError } {
+    if it.done || it.pos >= it.end {
+        it.done = true
+        return .None
+    }
+    let (hdr_u16, p1) = read_u16_le_at(data, it.pos, it.end)?
+    let code: u16 = hdr_u16 >> 6u16
+    let short_len: u16 = hdr_u16 & 0x3Fu16
+    let is_long: bool = short_len == 0x3Fu16
+    let p: u64 = p1
+    let len: u64 = if is_long {
+        let (l32, p2) = read_u32_le_at(data, p, it.end)?
+        p = p2
+        l32.to_u64()
+    } else {
+        short_len.to_u64()
+    }
+    if len > it.end - p {
+        fail .Truncated { needed: len, available: it.end - p }
+    }
+    let next_pos: u64 = p + len
+    it.pos = next_pos
+    if code == TAG_END {
+        it.done = true
+        return .None
+    }
+    .Some(RawTag { code, data_start: p, data_len: len, is_long })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Core Tag Parsers (Control, Metadata, Sprites, Scripts, Assets)
+// ---------------------------------------------------------------------------
+
+/// Parse `SetBackgroundColor` (Tag 9: 3-byte RGB). Zero heap allocations.
+@inline(always)
+pub fn parse_set_background_color(payload: [u8]) -> Color fails { SwfError } {
+    let (c, _) = read_rgb_at(payload, 0u64, payload.len())?
+    c
+}
+
+/// Parse `FileAttributes` (Tag 69: `u32 LE` flags). Zero heap allocations.
+@inline(always)
+pub fn parse_file_attributes(payload: [u8]) -> FileAttributes fails { SwfError } {
+    let (v, _) = read_u32_le_at(payload, 0u64, payload.len())?
+    FileAttributes.from_bits_truncate((v & 0xFFu32).to_u8())
+}
+
+/// Zero-allocation parsed `FrameLabel` (Tag 43).
+@derive(Copy, Eq, Show)
+pub struct FrameLabelView {
+    pub label: ByteSpan
+    pub is_anchor: bool
+}
+
+/// Parse `FrameLabel` (Tag 43: NUL-terminated label + optional anchor byte). Zero heap allocations.
+pub fn parse_frame_label(payload: [u8]) -> FrameLabelView fails { SwfError } {
+    let end: u64 = payload.len()
+    let (label, p1) = read_cstr_span_at(payload, 0u64, end)?
+    let is_anchor: bool = if p1 < end { payload[p1] != 0u8 } else { false }
+    FrameLabelView { label, is_anchor }
+}
+
+/// Parse `Metadata` (Tag 77: NUL-terminated XML/XMP string). Zero heap allocations.
+pub fn parse_metadata(payload: [u8]) -> ByteSpan fails { SwfError } {
+    let (s, _) = read_cstr_span_at(payload, 0u64, payload.len())?
+    s
+}
+
+/// Zero-allocation parsed `Protect` (Tag 24).
+@derive(Copy, Eq, Show)
+pub struct ProtectView {
+    pub has_password: bool
+    pub password: ByteSpan
+}
+
+/// Parse `Protect` (Tag 24: empty or 2 reserved bytes + NUL-terminated MD5 password).
+pub fn parse_protect(payload: [u8]) -> ProtectView fails { SwfError } {
+    if payload.len() == 0u64 {
+        return ProtectView { has_password: false, password: ByteSpan.empty() }
+    }
+    let (_, p1) = read_u16_le_at(payload, 0u64, payload.len())?
+    let (pw, _) = read_cstr_span_at(payload, p1, payload.len())?
+    ProtectView { has_password: true, password: pw }
+}
+
+/// Parsed `ScriptLimits` (Tag 65).
+@derive(Copy, Eq, Show)
+pub struct ScriptLimits {
+    pub max_recursion_depth: u16
+    pub timeout_in_seconds: u16
+}
+
+/// Parse `ScriptLimits` (Tag 65). Zero heap allocations.
+pub fn parse_script_limits(payload: [u8]) -> ScriptLimits fails { SwfError } {
+    let (max_rec, p1) = read_u16_le_at(payload, 0u64, payload.len())?
+    let (timeout, _) = read_u16_le_at(payload, p1, payload.len())?
+    ScriptLimits { max_recursion_depth: max_rec, timeout_in_seconds: timeout }
+}
+
+/// Parsed `SetTabIndex` (Tag 66).
+@derive(Copy, Eq, Show)
+pub struct SetTabIndex {
+    pub depth: u16
+    pub tab_index: u16
+}
+
+/// Parse `SetTabIndex` (Tag 66). Zero heap allocations.
+pub fn parse_set_tab_index(payload: [u8]) -> SetTabIndex fails { SwfError } {
+    let (depth, p1) = read_u16_le_at(payload, 0u64, payload.len())?
+    let (tab_index, _) = read_u16_le_at(payload, p1, payload.len())?
+    SetTabIndex { depth, tab_index }
+}
+
+/// Zero-allocation `(id, name)` item shared by `ExportAssets` (Tag 56) and `SymbolClass` (Tag 76).
+@derive(Copy, Eq, Show)
+pub struct IdNameView {
+    pub id: u16
+    pub name: ByteSpan
+}
+
+/// Zero-allocation iterator for `ExportAssets` (Tag 56) and `SymbolClass` (Tag 76).
+@derive(Copy, Eq, Show)
+pub struct IdNameIter {
+    pub pos: u64
+    pub end: u64
+    pub remaining: u16
+}
+
+/// Initialize an `IdNameIter` over an `ExportAssets` or `SymbolClass` tag payload.
+pub fn IdNameIter.parse(payload: [u8]) -> IdNameIter fails { SwfError } {
+    let (count, p1) = read_u16_le_at(payload, 0u64, payload.len())?
+    IdNameIter { pos: p1, end: payload.len(), remaining: count }
+}
+
+/// Yield the next `(id, name)` pair with 0 heap allocations.
+pub fn IdNameIter.next(mut it: IdNameIter, payload: [u8]) -> Option<IdNameView> fails { SwfError } {
+    if it.remaining == 0u16 {
+        return .None
+    }
+    let (id, p1) = read_u16_le_at(payload, it.pos, it.end)?
+    let (name, p2) = read_cstr_span_at(payload, p1, it.end)?
+    it.pos = p2
+    it.remaining -= 1u16
+    .Some(IdNameView { id, name })
+}
+
+/// Zero-allocation entry inside `DefineSceneAndFrameLabelData` (Tag 86).
+@derive(Copy, Eq, Show)
+pub struct SceneLabelEntryView {
+    pub is_scene: bool
+    pub frame_num: u32
+    pub label: ByteSpan
+}
+
+/// Zero-allocation iterator over scenes followed by frame labels in `DefineSceneAndFrameLabelData` (Tag 86).
+@derive(Copy, Eq, Show)
+pub struct SceneAndLabelIter {
+    pub pos: u64
+    pub end: u64
+    pub scene_remaining: u32
+    pub label_remaining: u32
+    pub in_labels: bool
+}
+
+/// Initialize a `SceneAndLabelIter` for `DefineSceneAndFrameLabelData` (Tag 86).
+pub fn SceneAndLabelIter.parse(payload: [u8]) -> SceneAndLabelIter fails { SwfError } {
+    let (sc, p1) = read_encoded_u32_at(payload, 0u64, payload.len())?
+    SceneAndLabelIter {
+        pos: p1,
+        end: payload.len(),
+        scene_remaining: sc,
+        label_remaining: 0u32,
+        in_labels: false,
+    }
+}
+
+/// Yield all scene entries (`is_scene = true`) then all frame label entries (`is_scene = false`).
+pub fn SceneAndLabelIter.next(
+    mut it: SceneAndLabelIter,
+    payload: [u8],
+) -> Option<SceneLabelEntryView> fails { SwfError } {
+    if !it.in_labels {
+        if it.scene_remaining > 0u32 {
+            let (fnum, p1) = read_encoded_u32_at(payload, it.pos, it.end)?
+            let (lbl, p2) = read_cstr_span_at(payload, p1, it.end)?
+            it.pos = p2
+            it.scene_remaining -= 1u32
+            return .Some(SceneLabelEntryView { is_scene: true, frame_num: fnum, label: lbl })
+        }
+        let (lc, p1) = read_encoded_u32_at(payload, it.pos, it.end)?
+        it.pos = p1
+        it.label_remaining = lc
+        it.in_labels = true
+    }
+    if it.label_remaining == 0u32 {
+        return .None
+    }
+    let (fnum, p1) = read_encoded_u32_at(payload, it.pos, it.end)?
+    let (lbl, p2) = read_cstr_span_at(payload, p1, it.end)?
+    it.pos = p2
+    it.label_remaining -= 1u32
+    .Some(SceneLabelEntryView { is_scene: false, frame_num: fnum, label: lbl })
+}
+
+/// Zero-allocation parsed `DefineSprite` (Tag 39) header.
+@derive(Copy, Eq, Show)
+pub struct SpriteHeader {
+    pub id: u16
+    pub num_frames: u16
+    pub tags_start: u64
+    pub tags_end: u64
+}
+
+/// Parse `DefineSprite` (Tag 39) header (`id: u16`, `num_frames: u16`, sub-tag stream bounds).
+pub fn parse_sprite_header(payload: [u8]) -> SpriteHeader fails { SwfError } {
+    let (id, p1) = read_u16_le_at(payload, 0u64, payload.len())?
+    let (num_frames, p2) = read_u16_le_at(payload, p1, payload.len())?
+    SpriteHeader { id, num_frames, tags_start: p2, tags_end: payload.len() }
+}
+
+/// Construct a zero-allocation `RawTagIter` over a sprite's sub-tags.
+@inline(always)
+pub fn SpriteHeader.tags(sp: SpriteHeader) -> RawTagIter {
+    RawTagIter.new(sp.tags_start, sp.tags_end)
+}
+
+/// Zero-allocation parsed `DoInitAction` (Tag 59).
+@derive(Copy, Eq, Show)
+pub struct DoInitActionView {
+    pub id: u16
+    pub action_data: ByteSpan
+}
+
+pub fn parse_do_init_action(payload: [u8]) -> DoInitActionView fails { SwfError } {
+    let (id, p1) = read_u16_le_at(payload, 0u64, payload.len())?
+    DoInitActionView { id, action_data: ByteSpan.new(p1, payload.len() - p1) }
+}
+
+/// Zero-allocation parsed `DoABC2` (Tag 82).
+@derive(Copy, Eq, Show)
+pub struct DoAbc2View {
+    pub flags: u32
+    pub name: ByteSpan
+    pub data: ByteSpan
+}
+
+/// Parse `DoABC2` (Tag 82: `flags: u32`, NUL-terminated `name`, ABC bytecode `data`).
+pub fn parse_do_abc2(payload: [u8]) -> DoAbc2View fails { SwfError } {
+    let end: u64 = payload.len()
+    let (flags, p1) = read_u32_le_at(payload, 0u64, end)?
+    let (name, p2) = read_cstr_span_at(payload, p1, end)?
+    DoAbc2View { flags, name, data: ByteSpan.new(p2, end - p2) }
+}
+
+/// Zero-allocation parsed `DefineBits` (Tag 6) or `DefineBitsJPEG2` (Tag 21).
+@derive(Copy, Eq, Show)
+pub struct DefineBitsView {
+    pub id: u16
+    pub jpeg_data: ByteSpan
+}
+
+pub fn parse_define_bits(payload: [u8]) -> DefineBitsView fails { SwfError } {
+    let (id, p1) = read_u16_le_at(payload, 0u64, payload.len())?
+    DefineBitsView { id, jpeg_data: ByteSpan.new(p1, payload.len() - p1) }
+}
+
+/// Bitmap pixel format inside `DefineBitsLossless` (Tag 20) / `DefineBitsLossless2` (Tag 36).
+@derive(Copy, Eq, Show)
+pub enum BitmapFormat {
+    ColorMap8 { pub num_colors: u8 }
+    Rgb15
+    Rgb32
+}
+
+/// Zero-allocation parsed `DefineBitsLossless` (v1) / `DefineBitsLossless2` (v2).
+@derive(Copy, Eq, Show)
+pub struct DefineBitsLosslessView {
+    pub version: u8
+    pub id: u16
+    pub format: BitmapFormat
+    pub width: u16
+    pub height: u16
+    pub data: ByteSpan
+}
+
+pub fn parse_define_bits_lossless(payload: [u8], version: u8) -> DefineBitsLosslessView fails { SwfError } {
+    let end: u64 = payload.len()
+    let (id, p1) = read_u16_le_at(payload, 0u64, end)?
+    let (fmt_code, p2) = read_u8_at(payload, p1, end)?
+    let (width, p3) = read_u16_le_at(payload, p2, end)?
+    let (height, p4) = read_u16_le_at(payload, p3, end)?
+    let p: u64 = p4
+    let format: BitmapFormat = match fmt_code {
+        3u8 => {
+            let (nc, pn) = read_u8_at(payload, p, end)?
+            p = pn
+            .ColorMap8 { num_colors: nc }
+        }
+        4u8 => .Rgb15,
+        5u8 => .Rgb32,
+        _ => fail .InvalidBitmapFormat { format: fmt_code },
+    }
+    DefineBitsLosslessView { version, id, format, width, height, data: ByteSpan.new(p, end - p) }
+}
+
+/// Audio compression codec inside `DefineSound` (Tag 14).
+@derive(Copy, Eq, Show)
+pub enum AudioCompression {
+    UncompressedUnknownEndian
+    Adpcm
+    Mp3
+    Uncompressed
+    Nellymoser16Khz
+    Nellymoser8Khz
+    Nellymoser
+    G711ALawPcm
+    G711MuLawPcm
+    Aac
+    Speex
+}
+
+pub fn AudioCompression.from_u8(n: u8) -> AudioCompression fails { SwfError } {
+    match n {
+        0u8 => .UncompressedUnknownEndian,
+        1u8 => .Adpcm,
+        2u8 => .Mp3,
+        3u8 => .Uncompressed,
+        4u8 => .Nellymoser16Khz,
+        5u8 => .Nellymoser8Khz,
+        6u8 => .Nellymoser,
+        7u8 => .G711ALawPcm,
+        8u8 => .G711MuLawPcm,
+        10u8 => .Aac,
+        11u8 => .Speex,
+        _ => fail .InvalidSoundFormat,
+    }
+}
+
+pub fn AudioCompression.to_u8(c: AudioCompression) -> u8 {
+    match c {
+        .UncompressedUnknownEndian => 0u8,
+        .Adpcm => 1u8,
+        .Mp3 => 2u8,
+        .Uncompressed => 3u8,
+        .Nellymoser16Khz => 4u8,
+        .Nellymoser8Khz => 5u8,
+        .Nellymoser => 6u8,
+        .G711ALawPcm => 7u8,
+        .G711MuLawPcm => 8u8,
+        .Aac => 10u8,
+        .Speex => 11u8,
+    }
+}
+
+/// Decoded `SoundFormat` byte.
+@derive(Copy, Eq, Show)
+pub struct SoundFormat {
+    pub compression: AudioCompression
+    pub sample_rate: u16
+    pub is_16_bit: bool
+    pub is_stereo: bool
+}
+
+/// Zero-allocation parsed `DefineSound` (Tag 14).
+@derive(Copy, Eq, Show)
+pub struct DefineSoundView {
+    pub id: u16
+    pub format: SoundFormat
+    pub num_samples: u32
+    pub data: ByteSpan
+}
+
+pub fn parse_define_sound(payload: [u8]) -> DefineSoundView fails { SwfError } {
+    let end: u64 = payload.len()
+    let (id, p1) = read_u16_le_at(payload, 0u64, end)?
+    let (flags, p2) = read_u8_at(payload, p1, end)?
+    let compression: AudioCompression = AudioCompression.from_u8(flags >> 4u8)?
+    let sample_rate: u16 = match (flags >> 2u8) & 3u8 {
+        0u8 => 5512u16,
+        1u8 => 11025u16,
+        2u8 => 22050u16,
+        _ => 44100u16,
+    }
+    let is_16_bit: bool = (flags & 0x02u8) != 0u8
+    let is_stereo: bool = (flags & 0x01u8) != 0u8
+    let (num_samples, p3) = read_u32_le_at(payload, p2, end)?
+    DefineSoundView {
+        id,
+        format: SoundFormat { compression, sample_rate, is_16_bit, is_stereo },
+        num_samples,
+        data: ByteSpan.new(p3, end - p3),
+    }
+}
+
+/// Zero-allocation parsed `DefineFontInfo` (Tag 13, v1) / `DefineFontInfo2` (Tag 62, v2).
+@derive(Copy, Eq, Show)
+pub struct DefineFontInfoView {
+    pub id: u16
+    pub version: u8
+    pub name: ByteSpan
+    pub flags: u8
+    pub language: u8
+    pub has_wide_codes: bool
+    pub code_table_span: ByteSpan
+    pub code_count: u64
+}
+
+pub fn parse_define_font_info(payload: [u8], version: u8) -> DefineFontInfoView fails { SwfError } {
+    let end: u64 = payload.len()
+    let (id, p1) = read_u16_le_at(payload, 0u64, end)?
+    let (name, p2) = read_len_str_span_at(payload, p1, end)?
+    let (flags, p3) = read_u8_at(payload, p2, end)?
+    let p: u64 = p3
+    let language: u8 = 0u8
+    if version >= 2u8 {
+        let (lang, pn) = read_u8_at(payload, p, end)?
+        if lang > 5u8 {
+            fail .InvalidLanguage { code: lang }
+        }
+        language = lang
+        p = pn
+    }
+    let has_wide: bool = (flags & 0x01u8) != 0u8
+    let rem: u64 = end - p
+    let code_count: u64 = if has_wide { rem / 2u64 } else { rem }
+    DefineFontInfoView {
+        id,
+        version,
+        name,
+        flags: flags & 0x3Fu8,
+        language,
+        has_wide_codes: has_wide,
+        code_table_span: ByteSpan.new(p, rem),
+        code_count,
+    }
+}
+
+/// `DefineEditText` (Tag 37) flag constants.
+pub const EDIT_TEXT_HAS_FONT: u16 = 1u16 << 0u16
+pub const EDIT_TEXT_HAS_MAX_LENGTH: u16 = 1u16 << 1u16
+pub const EDIT_TEXT_HAS_TEXT_COLOR: u16 = 1u16 << 2u16
+pub const EDIT_TEXT_READ_ONLY: u16 = 1u16 << 3u16
+pub const EDIT_TEXT_PASSWORD: u16 = 1u16 << 4u16
+pub const EDIT_TEXT_MULTILINE: u16 = 1u16 << 5u16
+pub const EDIT_TEXT_WORD_WRAP: u16 = 1u16 << 6u16
+pub const EDIT_TEXT_HAS_TEXT: u16 = 1u16 << 7u16
+pub const EDIT_TEXT_USE_OUTLINES: u16 = 1u16 << 8u16
+pub const EDIT_TEXT_HTML: u16 = 1u16 << 9u16
+pub const EDIT_TEXT_WAS_STATIC: u16 = 1u16 << 10u16
+pub const EDIT_TEXT_BORDER: u16 = 1u16 << 11u16
+pub const EDIT_TEXT_NO_SELECT: u16 = 1u16 << 12u16
+pub const EDIT_TEXT_HAS_LAYOUT: u16 = 1u16 << 13u16
+pub const EDIT_TEXT_AUTO_SIZE: u16 = 1u16 << 14u16
+pub const EDIT_TEXT_HAS_FONT_CLASS: u16 = 1u16 << 15u16
+
+/// Zero-allocation parsed `DefineEditText` (Tag 37).
+@derive(Eq, Show)
+pub struct DefineEditTextView {
+    pub id: u16
+    pub bounds: Rectangle
+    pub flags: u16
+    pub font_id: u16
+    pub font_class: ByteSpan
+    pub height: u16
+    pub color: Color
+    pub max_length: u16
+    pub align: u8
+    pub left_margin: u16
+    pub right_margin: u16
+    pub indent: i16
+    pub leading: i16
+    pub variable_name: ByteSpan
+    pub initial_text: ByteSpan
+}
+
+pub fn parse_define_edit_text(payload: [u8]) -> DefineEditTextView fails { SwfError } {
+    let end: u64 = payload.len()
+    let (id, p1) = read_u16_le_at(payload, 0u64, end)?
+    let (bounds, p2) = read_rectangle_at(payload, p1, end)?
+    let (flags, p3) = read_u16_le_at(payload, p2, end)?
+    let p: u64 = p3
+
+    let font_id: u16 = 0u16
+    if (flags & EDIT_TEXT_HAS_FONT) != 0u16 {
+        let (fid, pn) = read_u16_le_at(payload, p, end)?
+        font_id = fid
+        p = pn
+    }
+    let font_class: ByteSpan = ByteSpan.empty()
+    if (flags & EDIT_TEXT_HAS_FONT_CLASS) != 0u16 {
+        let (fc, pn) = read_cstr_span_at(payload, p, end)?
+        font_class = fc
+        p = pn
+    }
+    let height: u16 = 0u16
+    if (flags & (EDIT_TEXT_HAS_FONT | EDIT_TEXT_HAS_FONT_CLASS)) != 0u16 {
+        let (h, pn) = read_u16_le_at(payload, p, end)?
+        height = h
+        p = pn
+    }
+    let color: Color = Color.black()
+    if (flags & EDIT_TEXT_HAS_TEXT_COLOR) != 0u16 {
+        let (c, pn) = read_rgba_at(payload, p, end)?
+        color = c
+        p = pn
+    }
+    let max_length: u16 = 0u16
+    if (flags & EDIT_TEXT_HAS_MAX_LENGTH) != 0u16 {
+        let (ml, pn) = read_u16_le_at(payload, p, end)?
+        max_length = ml
+        p = pn
+    }
+    let align: u8 = 0u8
+    let left_margin: u16 = 0u16
+    let right_margin: u16 = 0u16
+    let indent: i16 = 0i16
+    let leading: i16 = 0i16
+    if (flags & EDIT_TEXT_HAS_LAYOUT) != 0u16 {
+        let (al, pa) = read_u8_at(payload, p, end)?
+        if al > 3u8 {
+            fail .InvalidTagData { tag_code: TAG_DEFINE_EDIT_TEXT }
+        }
+        let (lm, pb) = read_u16_le_at(payload, pa, end)?
+        let (rm, pc) = read_u16_le_at(payload, pb, end)?
+        let (ind, pd) = read_i16_le_at(payload, pc, end)?
+        let (ld, pe) = read_i16_le_at(payload, pd, end)?
+        align = al
+        left_margin = lm
+        right_margin = rm
+        indent = ind
+        leading = ld
+        p = pe
+    }
+    let (var_name, pv) = read_cstr_span_at(payload, p, end)?
+    p = pv
+    let init_text: ByteSpan = ByteSpan.empty()
+    if (flags & EDIT_TEXT_HAS_TEXT) != 0u16 {
+        let (it, pi) = read_cstr_span_at(payload, p, end)?
+        init_text = it
+        p = pi
+    }
+    DefineEditTextView {
+        id, bounds, flags, font_id, font_class, height, color, max_length,
+        align, left_margin, right_margin, indent, leading,
+        variable_name: var_name, initial_text: init_text,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// High-Level Owned SWF Document & Recursive Tag Parser
+// ---------------------------------------------------------------------------
+
+pub struct IdNameEntry {
+    pub id: u16
+    pub name: Vec<u8>
+}
+
+pub struct FrameLabelEntry {
+    pub frame_num: u32
+    pub label: Vec<u8>
+}
+
+pub struct OwnedPlaceObject {
+    pub view: PlaceObjectView
+    pub name: Vec<u8>
+    pub class_name: Vec<u8>
+    pub filters: Vec<FilterView>
+    pub amf_data: Vec<u8>
+}
+
+pub struct OwnedSprite {
+    pub id: u16
+    pub num_frames: u16
+    pub tags: Vec<SwfTag>
+}
+
+/// High-level owned decoded SWF tag.
+pub enum SwfTag {
+    ShowFrame
+    SetBackgroundColor { pub color: Color }
+    FileAttributes { pub attrs: FileAttributes }
+    Metadata { pub xml: Vec<u8> }
+    Protect { pub password: Option<Vec<u8>> }
+    ScriptLimits { pub limits: ScriptLimits }
+    SetTabIndex { pub tab: SetTabIndex }
+    FrameLabel { pub label: Vec<u8>, pub is_anchor: bool }
+    ExportAssets { pub entries: Vec<IdNameEntry> }
+    SymbolClass { pub entries: Vec<IdNameEntry> }
+    DefineSceneAndFrameLabelData { pub scenes: Vec<FrameLabelEntry>, pub frame_labels: Vec<FrameLabelEntry> }
+    PlaceObject { pub place: OwnedPlaceObject }
+    RemoveObject { pub remove: RemoveObject }
+    DefineShape { pub shape: Shape }
+    DefineSprite { pub sprite: OwnedSprite }
+    DoAction { pub data: Vec<u8> }
+    DoInitAction { pub id: u16, pub data: Vec<u8> }
+    DoAbc { pub data: Vec<u8> }
+    DoAbc2 { pub flags: u32, pub name: Vec<u8>, pub data: Vec<u8> }
+    DefineBits { pub id: u16, pub jpeg_data: Vec<u8> }
+    DefineBitsLossless { pub info: DefineBitsLosslessView, pub data: Vec<u8> }
+    DefineSound { pub info: DefineSoundView, pub data: Vec<u8> }
+    DefineFontInfo { pub info: DefineFontInfoView, pub name: Vec<u8>, pub code_table: Vec<u16> }
+    DefineEditText { pub info: DefineEditTextView, pub font_class: Vec<u8>, pub variable_name: Vec<u8>, pub initial_text: Vec<u8> }
+    Unknown { pub code: u16, pub data: Vec<u8> }
+}
+
+/// Complete owned parsed SWF document (header + decoded tags).
+pub struct SwfDocument {
+    pub header: SwfHeaderExt
+    pub tags: Vec<SwfTag>
+}
+
+priv fn parse_id_name_list(payload: [u8], limits: SwfLimits) -> Vec<IdNameEntry> fails { SwfError } {
+    let it: IdNameIter = IdNameIter.parse(payload)?
+    if it.remaining.to_u64() > limits.max_entries {
+        fail .LimitExceeded { limit: limits.max_entries, actual: it.remaining.to_u64() }
+    }
+    let out: Vec<IdNameEntry> = Vec.with_capacity(it.remaining.to_u64())
+    loop {
+        let .Some(e) = it.next(payload)? else { break }
+        out.push(IdNameEntry { id: e.id, name: e.name.to_vec(payload) })
+    }
+    out
+}
+
+priv fn parse_tag_list_rec(
+    buf: [u8],
+    start: u64,
+    end: u64,
+    swf_version: u8,
+    limits: SwfLimits,
+    sprite_depth: u32,
+) -> Vec<SwfTag> fails { SwfError } {
+    let tags: Vec<SwfTag> = Vec.new()
+    let it: RawTagIter = RawTagIter.new(start, end)
+    loop {
+        let .Some(raw) = it.next(buf)? else { break }
+        if tags.len() >= limits.max_tags {
+            fail .LimitExceeded { limit: limits.max_tags, actual: tags.len() + 1u64 }
+        }
+        let pl: [u8] = raw.payload(buf)
+        let code: u16 = raw.code
+        if code == TAG_SHOW_FRAME {
+            tags.push(.ShowFrame)
+        } else if code == TAG_SET_BACKGROUND_COLOR {
+            tags.push(.SetBackgroundColor { color: parse_set_background_color(pl)? })
+        } else if code == TAG_FILE_ATTRIBUTES {
+            tags.push(.FileAttributes { attrs: parse_file_attributes(pl)? })
+        } else if code == TAG_METADATA {
+            let sp: ByteSpan = parse_metadata(pl)?
+            tags.push(.Metadata { xml: sp.to_vec(pl) })
+        } else if code == TAG_PROTECT {
+            let pv: ProtectView = parse_protect(pl)?
+            let pw: Option<Vec<u8>> = if pv.has_password { .Some(pv.password.to_vec(pl)) } else { .None }
+            tags.push(.Protect { password: pw })
+        } else if code == TAG_SCRIPT_LIMITS {
+            tags.push(.ScriptLimits { limits: parse_script_limits(pl)? })
+        } else if code == TAG_SET_TAB_INDEX {
+            tags.push(.SetTabIndex { tab: parse_set_tab_index(pl)? })
+        } else if code == TAG_FRAME_LABEL {
+            let fl: FrameLabelView = parse_frame_label(pl)?
+            tags.push(.FrameLabel { label: fl.label.to_vec(pl), is_anchor: fl.is_anchor })
+        } else if code == TAG_EXPORT_ASSETS {
+            tags.push(.ExportAssets { entries: parse_id_name_list(pl, limits)? })
+        } else if code == TAG_SYMBOL_CLASS {
+            tags.push(.SymbolClass { entries: parse_id_name_list(pl, limits)? })
+        } else if code == TAG_DEFINE_SCENE_AND_FRAME_LABEL_DATA {
+            let sit: SceneAndLabelIter = SceneAndLabelIter.parse(pl)?
+            let scenes: Vec<FrameLabelEntry> = Vec.new()
+            let flabels: Vec<FrameLabelEntry> = Vec.new()
+            loop {
+                let .Some(ev) = sit.next(pl)? else { break }
+                if scenes.len() + flabels.len() >= limits.max_entries {
+                    fail .LimitExceeded { limit: limits.max_entries, actual: scenes.len() + flabels.len() + 1u64 }
+                }
+                let entry: FrameLabelEntry = FrameLabelEntry { frame_num: ev.frame_num, label: ev.label.to_vec(pl) }
+                if ev.is_scene {
+                    scenes.push(move entry)
+                } else {
+                    flabels.push(move entry)
+                }
+            }
+            tags.push(.DefineSceneAndFrameLabelData { scenes, frame_labels: flabels })
+        } else if code == TAG_PLACE_OBJECT || code == TAG_PLACE_OBJECT2 || code == TAG_PLACE_OBJECT3 || code == TAG_PLACE_OBJECT4 {
+            let pv_num: u8 = if code == TAG_PLACE_OBJECT {
+                1u8
+            } else if code == TAG_PLACE_OBJECT2 {
+                2u8
+            } else if code == TAG_PLACE_OBJECT3 {
+                3u8
+            } else {
+                4u8
+            }
+            let view: PlaceObjectView = parse_place_object_v(pl, pv_num, swf_version)?
+            let filters: Vec<FilterView> = Vec.new()
+            if view.has_filters {
+                let fit: FilterIter = view.filters()
+                loop {
+                    let .Some(fv) = fit.next(pl)? else { break }
+                    filters.push(fv)
+                }
+            }
+            tags.push(.PlaceObject {
+                place: OwnedPlaceObject {
+                    view,
+                    name: if view.has_name { view.name.to_vec(pl) } else { Vec.new() },
+                    class_name: if view.has_class_name { view.class_name.to_vec(pl) } else { Vec.new() },
+                    filters,
+                    amf_data: view.amf_data.to_vec(pl),
+                },
+            })
+        } else if code == TAG_REMOVE_OBJECT {
+            tags.push(.RemoveObject { remove: parse_remove_object1(pl)? })
+        } else if code == TAG_REMOVE_OBJECT2 {
+            tags.push(.RemoveObject { remove: parse_remove_object2(pl)? })
+        } else if code == TAG_DEFINE_SHAPE || code == TAG_DEFINE_SHAPE2 || code == TAG_DEFINE_SHAPE3 || code == TAG_DEFINE_SHAPE4 {
+            let sv: u8 = if code == TAG_DEFINE_SHAPE {
+                1u8
+            } else if code == TAG_DEFINE_SHAPE2 {
+                2u8
+            } else if code == TAG_DEFINE_SHAPE3 {
+                3u8
+            } else {
+                4u8
+            }
+            let shape: Shape = parse_define_shape(pl, sv, swf_version, limits)?
+            tags.push(.DefineShape { shape })
+        } else if code == TAG_DEFINE_SPRITE {
+            if sprite_depth >= limits.max_sprite_depth {
+                fail .MaxSpriteDepthExceeded { max_depth: limits.max_sprite_depth }
+            }
+            let sp: SpriteHeader = parse_sprite_header(pl)?
+            let sub_tags: Vec<SwfTag> = parse_tag_list_rec(
+                pl,
+                sp.tags_start,
+                sp.tags_end,
+                swf_version,
+                limits,
+                sprite_depth + 1u32,
+            )?
+            tags.push(.DefineSprite { sprite: OwnedSprite { id: sp.id, num_frames: sp.num_frames, tags: sub_tags } })
+        } else if code == TAG_DO_ACTION {
+            let d: Vec<u8> = Vec.with_capacity_u8(pl.len())
+            d.push_bytes(pl)
+            tags.push(.DoAction { data: d })
+        } else if code == TAG_DO_INIT_ACTION {
+            let dia: DoInitActionView = parse_do_init_action(pl)?
+            tags.push(.DoInitAction { id: dia.id, data: dia.action_data.to_vec(pl) })
+        } else if code == TAG_DO_ABC {
+            let d: Vec<u8> = Vec.with_capacity_u8(pl.len())
+            d.push_bytes(pl)
+            tags.push(.DoAbc { data: d })
+        } else if code == TAG_DO_ABC2 {
+            let abc: DoAbc2View = parse_do_abc2(pl)?
+            tags.push(.DoAbc2 { flags: abc.flags, name: abc.name.to_vec(pl), data: abc.data.to_vec(pl) })
+        } else if code == TAG_DEFINE_BITS {
+            let db: DefineBitsView = parse_define_bits(pl)?
+            tags.push(.DefineBits { id: db.id, jpeg_data: db.jpeg_data.to_vec(pl) })
+        } else if code == TAG_DEFINE_BITS_LOSSLESS || code == TAG_DEFINE_BITS_LOSSLESS2 {
+            let ver: u8 = if code == TAG_DEFINE_BITS_LOSSLESS { 1u8 } else { 2u8 }
+            let info: DefineBitsLosslessView = parse_define_bits_lossless(pl, ver)?
+            tags.push(.DefineBitsLossless { info, data: info.data.to_vec(pl) })
+        } else if code == TAG_DEFINE_SOUND {
+            let info: DefineSoundView = parse_define_sound(pl)?
+            tags.push(.DefineSound { info, data: info.data.to_vec(pl) })
+        } else if code == TAG_DEFINE_FONT_INFO || code == TAG_DEFINE_FONT_INFO2 {
+            let ver: u8 = if code == TAG_DEFINE_FONT_INFO { 1u8 } else { 2u8 }
+            let info: DefineFontInfoView = parse_define_font_info(pl, ver)?
+            let ct: Vec<u16> = Vec.with_capacity(info.code_count)
+            let p: u64 = info.code_table_span.start
+            let cend: u64 = info.code_table_span.end()
+            if info.has_wide_codes {
+                while p + 2u64 <= cend {
+                    let (v, pn) = read_u16_le_at(pl, p, cend)?
+                    ct.push(v)
+                    p = pn
+                }
+            } else {
+                while p < cend {
+                    ct.push(pl[p].to_u16())
+                    p += 1u64
+                }
+            }
+            tags.push(.DefineFontInfo { info, name: info.name.to_vec(pl), code_table: ct })
+        } else if code == TAG_DEFINE_EDIT_TEXT {
+            let info: DefineEditTextView = parse_define_edit_text(pl)?
+            tags.push(.DefineEditText {
+                info,
+                font_class: info.font_class.to_vec(pl),
+                variable_name: info.variable_name.to_vec(pl),
+                initial_text: info.initial_text.to_vec(pl),
+            })
+        } else {
+            let d: Vec<u8> = Vec.with_capacity_u8(pl.len())
+            d.push_bytes(pl)
+            tags.push(.Unknown { code, data: d })
+        }
+    }
+    tags
+}
+
+/// Decompress and parse a full SWF (`"FWS"` or `"CWS"`) using default `SwfLimits`.
+pub fn parse_swf(data: [u8]) -> SwfDocument fails { SwfError } {
+    parse_swf_with_limits(data, SwfLimits.default_val())?
+}
+
+/// Decompress and parse a full SWF (`"FWS"` or `"CWS"`) enforcing `SwfLimits`.
+pub fn parse_swf_with_limits(data: [u8], limits: SwfLimits) -> SwfDocument fails { SwfError } {
+    let swf_buf: SwfBuffer = decompress_swf_with_limits(data, limits)?
+    let view: [u8] = swf_buf.data.view_of()
+    let tags: Vec<SwfTag> = parse_tag_list_rec(
+        view,
+        0u64,
+        view.len(),
+        swf_buf.header.header.version,
+        limits,
+        0u32,
+    )?
+    SwfDocument { header: swf_buf.header, tags }
+}

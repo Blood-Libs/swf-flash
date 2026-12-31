@@ -1,0 +1,842 @@
+/// Vector shape codec for `DefineShape` (Tag 2), `DefineShape2` (Tag 22),
+/// `DefineShape3` (Tag 32), and `DefineShape4` (Tag 83).
+///
+/// Features both:
+/// - **Zero-allocation streaming API (`@budget(max_heap_allocs: 0)`):**
+///   `parse_shape_header`, `scan_shape_styles`, `FillStyleIter`, `GradientStopIter`,
+///   `LineStyleIter`, and `ShapeRecordIter` (including mid-shape `NEW_STYLES` blocks!).
+/// - **Owned AST API:**
+///   `Shape`, `ShapeStyles`, `FillStyle`, `Gradient`, `LineStyle`, `ShapeRecord`,
+///   and `parse_define_shape`.
+namespace swf_flash
+
+// ---------------------------------------------------------------------------
+// Shape Flags & Enums
+// ---------------------------------------------------------------------------
+
+pub const SHAPE_FLAG_HAS_SCALING_STROKES: u8 = 0x01u8
+pub const SHAPE_FLAG_HAS_NON_SCALING_STROKES: u8 = 0x02u8
+pub const SHAPE_FLAG_NON_ZERO_WINDING_RULE: u8 = 0x04u8
+
+pub const LINE_STYLE_PIXEL_HINTING: u16 = 1u16 << 0u16
+pub const LINE_STYLE_NO_V_SCALE: u16 = 1u16 << 1u16
+pub const LINE_STYLE_NO_H_SCALE: u16 = 1u16 << 2u16
+pub const LINE_STYLE_HAS_FILL: u16 = 1u16 << 3u16
+pub const LINE_STYLE_JOIN_MASK: u16 = 0x03u16 << 4u16
+pub const LINE_STYLE_JOIN_ROUND: u16 = 0x00u16 << 4u16
+pub const LINE_STYLE_JOIN_BEVEL: u16 = 0x01u16 << 4u16
+pub const LINE_STYLE_JOIN_MITER: u16 = 0x02u16 << 4u16
+pub const LINE_STYLE_START_CAP_MASK: u16 = 0x03u16 << 6u16
+pub const LINE_STYLE_END_CAP_MASK: u16 = 0x03u16 << 8u16
+pub const LINE_STYLE_NO_CLOSE: u16 = 1u16 << 10u16
+
+/// Gradient spread mode (`0 = Pad`, `1 = Reflect`, `2 = Repeat`; reserved `3` maps to `Pad`).
+@derive(Copy, Eq, Show)
+pub enum GradientSpread {
+    Pad
+    Reflect
+    Repeat
+}
+
+@inline(always)
+pub fn GradientSpread.from_u8(n: u8) -> GradientSpread {
+    match n & 3u8 {
+        1u8 => .Reflect,
+        2u8 => .Repeat,
+        _ => .Pad,
+    }
+}
+
+@inline(always)
+pub fn GradientSpread.to_u8(s: GradientSpread) -> u8 {
+    match s {
+        .Pad => 0u8,
+        .Reflect => 1u8,
+        .Repeat => 2u8,
+    }
+}
+
+/// Gradient interpolation mode (`0 = Rgb`, `1 = LinearRgb`; reserved `2|3` map to `Rgb`).
+@derive(Copy, Eq, Show)
+pub enum GradientInterpolation {
+    Rgb
+    LinearRgb
+}
+
+@inline(always)
+pub fn GradientInterpolation.from_u8(n: u8) -> GradientInterpolation {
+    if (n & 3u8) == 1u8 { .LinearRgb } else { .Rgb }
+}
+
+@inline(always)
+pub fn GradientInterpolation.to_u8(i: GradientInterpolation) -> u8 {
+    match i {
+        .Rgb => 0u8,
+        .LinearRgb => 1u8,
+    }
+}
+
+/// Single stop inside a gradient (`ratio: 0..=255`, `color`).
+@derive(Copy, Eq, Show)
+pub struct GradientRecord {
+    pub ratio: u8
+    pub color: Color
+}
+
+/// Line cap style (`LineStyle2`, SWF v8+ / `DefineShape4`).
+@derive(Copy, Eq, Show)
+pub enum LineCapStyle {
+    Round
+    None
+    Square
+}
+
+@inline(always)
+pub fn LineCapStyle.from_u8(n: u8) -> LineCapStyle {
+    match n & 3u8 {
+        1u8 => .None,
+        2u8 => .Square,
+        _ => .Round,
+    }
+}
+
+@inline(always)
+pub fn LineCapStyle.to_u8(c: LineCapStyle) -> u8 {
+    match c {
+        .Round => 0u8,
+        .None => 1u8,
+        .Square => 2u8,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Shape Streaming Types (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+/// Parsed `DefineShape 1..4` header + initial `ShapeStyles` table bounds. Zero heap allocations.
+@derive(Eq, Show)
+pub struct ShapeHeader {
+    pub version: u8
+    pub id: u16
+    pub shape_bounds: Rectangle
+    pub edge_bounds: Rectangle
+    pub flags: u8
+    pub styles: ShapeStyleHeader
+}
+
+/// Validated byte spans for one `SHAPEWITHSTYLE` / `NEW_STYLES` fill & line style block.
+@derive(Copy, Eq, Show)
+pub struct ShapeStyleHeader {
+    pub fill_count: u16
+    pub fill_span: ByteSpan
+    pub line_count: u16
+    pub line_span: ByteSpan
+    pub num_fill_bits: u8
+    pub num_line_bits: u8
+    /// Byte offset where the `ShapeRecord` bitstream starts immediately after this style block.
+    pub records_offset: u64
+}
+
+/// Zero-allocation parsed `FillStyle` entry.
+@derive(Copy, Eq, Show)
+pub enum FillStyleView {
+    Color { pub color: Color }
+    LinearGradient {
+        pub matrix: Matrix
+        pub spread: GradientSpread
+        pub interpolation: GradientInterpolation
+        pub stop_count: u8
+        pub stops_span: ByteSpan
+    }
+    RadialGradient {
+        pub matrix: Matrix
+        pub spread: GradientSpread
+        pub interpolation: GradientInterpolation
+        pub stop_count: u8
+        pub stops_span: ByteSpan
+    }
+    FocalGradient {
+        pub matrix: Matrix
+        pub spread: GradientSpread
+        pub interpolation: GradientInterpolation
+        pub focal_point: Fixed8
+        pub stop_count: u8
+        pub stops_span: ByteSpan
+    }
+    Bitmap {
+        pub id: u16
+        pub matrix: Matrix
+        pub is_smoothed: bool
+        pub is_repeating: bool
+    }
+}
+
+/// Zero-allocation iterator over gradient stops inside a `FillStyleView` gradient.
+@derive(Copy, Eq, Show)
+pub struct GradientStopIter {
+    pub pos: u64
+    pub end: u64
+    pub remaining: u8
+    pub has_alpha: bool
+}
+
+/// Construct a `GradientStopIter` for a gradient's `stops_span` (`shape_version >= 3` -> RGBA).
+@inline(always)
+pub fn GradientStopIter.new(stops_span: ByteSpan, stop_count: u8, shape_version: u8) -> GradientStopIter {
+    GradientStopIter {
+        pos: stops_span.start,
+        end: stops_span.end(),
+        remaining: stop_count,
+        has_alpha: shape_version >= 3u8,
+    }
+}
+
+/// Yield the next `GradientRecord` with 0 heap allocations.
+pub fn GradientStopIter.next(mut it: GradientStopIter, data: [u8]) -> Option<GradientRecord> fails { SwfError } {
+    if it.remaining == 0u8 {
+        return .None
+    }
+    let (ratio, p1) = read_u8_at(data, it.pos, it.end)?
+    let color: Color = Color.black()
+    let p2: u64 = p1
+    if it.has_alpha {
+        let (c, pn) = read_rgba_at(data, p1, it.end)?
+        color = c
+        p2 = pn
+    } else {
+        let (c, pn) = read_rgb_at(data, p1, it.end)?
+        color = c
+        p2 = pn
+    }
+    it.pos = p2
+    it.remaining -= 1u8
+    .Some(GradientRecord { ratio, color })
+}
+
+/// Zero-allocation parsed `LineStyle` / `LineStyle2` entry.
+@derive(Copy, Eq, Show)
+pub struct LineStyleView {
+    pub width: u16
+    pub flags: u16
+    pub miter_limit: Fixed8
+    pub fill: FillStyleView
+}
+
+@inline(always)
+pub fn LineStyleView.start_cap(ls: LineStyleView) -> LineCapStyle {
+    LineCapStyle.from_u8(((ls.flags & LINE_STYLE_START_CAP_MASK) >> 6u16).to_u8())
+}
+
+@inline(always)
+pub fn LineStyleView.end_cap(ls: LineStyleView) -> LineCapStyle {
+    LineCapStyle.from_u8(((ls.flags & LINE_STYLE_END_CAP_MASK) >> 8u16).to_u8())
+}
+
+@inline(always)
+pub fn LineStyleView.join_code(ls: LineStyleView) -> u8 {
+    ((ls.flags & LINE_STYLE_JOIN_MASK) >> 4u16).to_u8()
+}
+
+@inline(always)
+pub fn LineStyleView.allow_close(ls: LineStyleView) -> bool {
+    (ls.flags & LINE_STYLE_NO_CLOSE) == 0u16
+}
+
+@inline(always)
+pub fn LineStyleView.allow_scale_x(ls: LineStyleView) -> bool {
+    (ls.flags & LINE_STYLE_NO_H_SCALE) == 0u16
+}
+
+@inline(always)
+pub fn LineStyleView.allow_scale_y(ls: LineStyleView) -> bool {
+    (ls.flags & LINE_STYLE_NO_V_SCALE) == 0u16
+}
+
+@inline(always)
+pub fn LineStyleView.is_pixel_hinted(ls: LineStyleView) -> bool {
+    (ls.flags & LINE_STYLE_PIXEL_HINTING) != 0u16
+}
+
+/// Parse one `FillStyle` at `pos` within `end`, returning `(FillStyleView, next_pos)`. Zero heap allocations.
+pub fn parse_fill_style_at(
+    data: [u8],
+    pos: u64,
+    end: u64,
+    shape_version: u8,
+    swf_version: u8,
+) -> (FillStyleView, u64) fails { SwfError } {
+    let (ft, p) = read_u8_at(data, pos, end)?
+    if ft == 0x00u8 {
+        if shape_version >= 3u8 {
+            let (c, pn) = read_rgba_at(data, p, end)?
+            return (.Color { color: c }, pn)
+        }
+        let (c, pn) = read_rgb_at(data, p, end)?
+        return (.Color { color: c }, pn)
+    }
+    if ft == 0x10u8 || ft == 0x12u8 || ft == 0x13u8 {
+        let (matrix, p1) = read_matrix_at(data, p, end)?
+        let (gflags, p2) = read_u8_at(data, p1, end)?
+        let spread: GradientSpread = GradientSpread.from_u8((gflags >> 6u8) & 3u8)
+        let interp: GradientInterpolation = GradientInterpolation.from_u8((gflags >> 4u8) & 3u8)
+        let stop_count: u8 = gflags & 0x0Fu8
+        let stop_size: u64 = if shape_version >= 3u8 { 5u64 } else { 4u64 }
+        let stops_bytes: u64 = stop_count.to_u64() * stop_size
+        ensure_avail(p2, end, stops_bytes)?
+        let stops_span: ByteSpan = ByteSpan.new(p2, stops_bytes)
+        let p3: u64 = p2 + stops_bytes
+        if ft == 0x13u8 {
+            let (fp_raw, p4) = read_i16_le_at(data, p3, end)?
+            if stop_count == 0u8 {
+                return (.Color { color: Color.black() }, p4)
+            }
+            return (
+                .FocalGradient {
+                    matrix, spread, interpolation: interp,
+                    focal_point: Fixed8.from_bits(fp_raw),
+                    stop_count, stops_span,
+                },
+                p4,
+            )
+        }
+        if stop_count == 0u8 {
+            return (.Color { color: Color.black() }, p3)
+        }
+        if ft == 0x10u8 {
+            return (.LinearGradient { matrix, spread, interpolation: interp, stop_count, stops_span }, p3)
+        }
+        return (.RadialGradient { matrix, spread, interpolation: interp, stop_count, stops_span }, p3)
+    }
+    if ft >= 0x40u8 && ft <= 0x43u8 {
+        let (id, p1) = read_u16_le_at(data, p, end)?
+        let (matrix, p2) = read_matrix_at(data, p1, end)?
+        let is_smoothed: bool = swf_version >= 8u8 && (ft & 0x02u8) == 0u8
+        let is_repeating: bool = (ft & 0x01u8) == 0u8
+        return (.Bitmap { id, matrix, is_smoothed, is_repeating }, p2)
+    }
+    fail .InvalidFillStyle { style_type: ft }
+}
+
+/// Parse one `LineStyle` (v1..3) or `LineStyle2` (v4) at `pos` within `end`. Zero heap allocations.
+pub fn parse_line_style_at(
+    data: [u8],
+    pos: u64,
+    end: u64,
+    shape_version: u8,
+    swf_version: u8,
+) -> (LineStyleView, u64) fails { SwfError } {
+    let (width, p1) = read_u16_le_at(data, pos, end)?
+    if shape_version < 4u8 {
+        if shape_version >= 3u8 {
+            let (c, pn) = read_rgba_at(data, p1, end)?
+            return (
+                LineStyleView { width, flags: 0u16, miter_limit: Fixed8.zero(), fill: .Color { color: c } },
+                pn,
+            )
+        }
+        let (c, pn) = read_rgb_at(data, p1, end)?
+        return (
+            LineStyleView { width, flags: 0u16, miter_limit: Fixed8.zero(), fill: .Color { color: c } },
+            pn,
+        )
+    }
+    let (raw_flags, p2) = read_u16_le_at(data, p1, end)?
+    let flags: u16 = raw_flags
+    // Match Flash / Ruffle normalization of reserved cap/join bit patterns (`0b11`)
+    if (flags & LINE_STYLE_JOIN_MASK) == LINE_STYLE_JOIN_MASK {
+        flags = flags & (LINE_STYLE_JOIN_MASK ^ 0xFFFFu16)
+    }
+    if (flags & LINE_STYLE_START_CAP_MASK) == LINE_STYLE_START_CAP_MASK {
+        flags = flags & (LINE_STYLE_START_CAP_MASK ^ 0xFFFFu16)
+    }
+    if (flags & LINE_STYLE_END_CAP_MASK) == LINE_STYLE_END_CAP_MASK {
+        flags = flags & (LINE_STYLE_END_CAP_MASK ^ 0xFFFFu16)
+    }
+    let p: u64 = p2
+    let miter: Fixed8 = Fixed8.zero()
+    if (flags & LINE_STYLE_JOIN_MASK) == LINE_STYLE_JOIN_MITER {
+        let (mraw, pn) = read_i16_le_at(data, p, end)?
+        miter = Fixed8.from_bits(mraw)
+        p = pn
+    }
+    let fill: FillStyleView = .Color { color: Color.black() }
+    if (flags & LINE_STYLE_HAS_FILL) != 0u16 {
+        let (fv, pn) = parse_fill_style_at(data, p, end, shape_version, swf_version)?
+        fill = fv
+        p = pn
+    } else {
+        let (c, pn) = read_rgba_at(data, p, end)?
+        fill = .Color { color: c }
+        p = pn
+    }
+    (LineStyleView { width, flags, miter_limit: miter, fill }, p)
+}
+
+/// Scan and validate a `FillStyleArray` + `LineStyleArray` + `NumFillBits/NumLineBits` byte
+/// with 0 heap allocations, returning its `ShapeStyleHeader`.
+pub fn scan_shape_styles(
+    data: [u8],
+    pos: u64,
+    end: u64,
+    shape_version: u8,
+    swf_version: u8,
+) -> ShapeStyleHeader fails { SwfError } {
+    let (fc8, p) = read_u8_at(data, pos, end)?
+    let fill_count: u16 = if fc8 == 0xFFu8 {
+        let (fc16, pn) = read_u16_le_at(data, p, end)?
+        p = pn
+        fc16
+    } else {
+        fc8.to_u16()
+    }
+    let fill_start: u64 = p
+    let fi: u16 = 0u16
+    while fi < fill_count {
+        let (_, pn) = parse_fill_style_at(data, p, end, shape_version, swf_version)?
+        p = pn
+        fi += 1u16
+    }
+    let fill_span: ByteSpan = ByteSpan.new(fill_start, p - fill_start)
+
+    let (lc8, p2) = read_u8_at(data, p, end)?
+    p = p2
+    let line_count: u16 = if lc8 == 0xFFu8 {
+        let (lc16, pn) = read_u16_le_at(data, p, end)?
+        p = pn
+        lc16
+    } else {
+        lc8.to_u16()
+    }
+    let line_start: u64 = p
+    let li: u16 = 0u16
+    while li < line_count {
+        let (_, pn) = parse_line_style_at(data, p, end, shape_version, swf_version)?
+        p = pn
+        li += 1u16
+    }
+    let line_span: ByteSpan = ByteSpan.new(line_start, p - line_start)
+
+    let (nbits, p3) = read_u8_at(data, p, end)?
+    ShapeStyleHeader {
+        fill_count,
+        fill_span,
+        line_count,
+        line_span,
+        num_fill_bits: (nbits >> 4u8) & 0x0Fu8,
+        num_line_bits: nbits & 0x0Fu8,
+        records_offset: p3,
+    }
+}
+
+/// Zero-allocation iterator over a `ShapeStyleHeader`'s fill styles.
+@derive(Copy, Eq, Show)
+pub struct FillStyleIter {
+    pub pos: u64
+    pub end: u64
+    pub remaining: u16
+    pub shape_version: u8
+    pub swf_version: u8
+}
+
+@inline(always)
+pub fn FillStyleIter.from_styles(st: ShapeStyleHeader, shape_version: u8, swf_version: u8) -> FillStyleIter {
+    FillStyleIter {
+        pos: st.fill_span.start,
+        end: st.fill_span.end(),
+        remaining: st.fill_count,
+        shape_version,
+        swf_version,
+    }
+}
+
+pub fn FillStyleIter.next(mut it: FillStyleIter, data: [u8]) -> Option<FillStyleView> fails { SwfError } {
+    if it.remaining == 0u16 {
+        return .None
+    }
+    let (fv, next_pos) = parse_fill_style_at(data, it.pos, it.end, it.shape_version, it.swf_version)?
+    it.pos = next_pos
+    it.remaining -= 1u16
+    .Some(fv)
+}
+
+/// Zero-allocation iterator over a `ShapeStyleHeader`'s line styles.
+@derive(Copy, Eq, Show)
+pub struct LineStyleIter {
+    pub pos: u64
+    pub end: u64
+    pub remaining: u16
+    pub shape_version: u8
+    pub swf_version: u8
+}
+
+@inline(always)
+pub fn LineStyleIter.from_styles(st: ShapeStyleHeader, shape_version: u8, swf_version: u8) -> LineStyleIter {
+    LineStyleIter {
+        pos: st.line_span.start,
+        end: st.line_span.end(),
+        remaining: st.line_count,
+        shape_version,
+        swf_version,
+    }
+}
+
+pub fn LineStyleIter.next(mut it: LineStyleIter, data: [u8]) -> Option<LineStyleView> fails { SwfError } {
+    if it.remaining == 0u16 {
+        return .None
+    }
+    let (lv, next_pos) = parse_line_style_at(data, it.pos, it.end, it.shape_version, it.swf_version)?
+    it.pos = next_pos
+    it.remaining -= 1u16
+    .Some(lv)
+}
+
+/// Parse the header and initial styles of a `DefineShape` (1..4) payload with 0 heap allocations.
+pub fn parse_shape_header(
+    payload: [u8],
+    shape_version: u8,
+    swf_version: u8,
+) -> ShapeHeader fails { SwfError } {
+    let end: u64 = payload.len()
+    let (id, p1) = read_u16_le_at(payload, 0u64, end)?
+    let (shape_bounds, p2) = read_rectangle_at(payload, p1, end)?
+    let edge_bounds: Rectangle = shape_bounds
+    let flags: u8 = SHAPE_FLAG_HAS_NON_SCALING_STROKES
+    let p: u64 = p2
+    if shape_version >= 4u8 {
+        let (eb, p3) = read_rectangle_at(payload, p, end)?
+        let (fl, p4) = read_u8_at(payload, p3, end)?
+        edge_bounds = eb
+        flags = fl & 0x07u8
+        p = p4
+    }
+    let styles: ShapeStyleHeader = scan_shape_styles(payload, p, end, shape_version, swf_version)?
+    ShapeHeader { version: shape_version, id, shape_bounds, edge_bounds, flags, styles }
+}
+
+/// Zero-allocation parsed `ShapeRecord` (`StyleChange`, `StraightEdge`, `CurvedEdge`).
+@derive(Copy, Eq, Show)
+pub enum ShapeRecordView {
+    StyleChange {
+        pub has_move: bool
+        pub move_x: i32
+        pub move_y: i32
+        pub has_fill0: bool
+        pub fill0: u32
+        pub has_fill1: bool
+        pub fill1: u32
+        pub has_line: bool
+        pub line: u32
+        pub has_new_styles: bool
+        pub new_styles: ShapeStyleHeader
+    }
+    StraightEdge {
+        pub dx: i32
+        pub dy: i32
+    }
+    CurvedEdge {
+        pub control_dx: i32
+        pub control_dy: i32
+        pub anchor_dx: i32
+        pub anchor_dy: i32
+    }
+}
+
+/// Zero-allocation streaming iterator over all `ShapeRecord`s in a `DefineShape 1..4` payload.
+@derive(Copy, Eq, Show)
+pub struct ShapeRecordIter {
+    pub br: BitReader
+    pub swf_version: u8
+    pub shape_version: u8
+    pub num_fill_bits: u8
+    pub num_line_bits: u8
+    pub done: bool
+}
+
+/// Construct a `ShapeRecordIter` from a `ShapeHeader` and payload length.
+@inline(always)
+pub fn ShapeRecordIter.from_header(hdr: ShapeHeader, payload_len: u64, swf_version: u8) -> ShapeRecordIter {
+    ShapeRecordIter {
+        br: BitReader.new(hdr.styles.records_offset, payload_len),
+        swf_version,
+        shape_version: hdr.version,
+        num_fill_bits: hdr.styles.num_fill_bits,
+        num_line_bits: hdr.styles.num_line_bits,
+        done: false,
+    }
+}
+
+/// Yield the next `ShapeRecordView` (stopping cleanly on `EndShapeRecord`) with 0 heap allocations.
+pub fn ShapeRecordIter.next(
+    mut it: ShapeRecordIter,
+    payload: [u8],
+) -> Option<ShapeRecordView> fails { SwfError } {
+    if it.done {
+        return .None
+    }
+    let is_edge: bool = read_bool(payload, mut it.br)?
+    if is_edge {
+        let is_straight: bool = read_bool(payload, mut it.br)?
+        let nbits: u32 = read_ubits(payload, mut it.br, 4u32)? + 2u32
+        if is_straight {
+            let general: bool = read_bool(payload, mut it.br)?
+            let dx: i32 = 0i32
+            let dy: i32 = 0i32
+            if general {
+                dx = read_sbits(payload, mut it.br, nbits)?
+                dy = read_sbits(payload, mut it.br, nbits)?
+            } else {
+                let vert: bool = read_bool(payload, mut it.br)?
+                if vert {
+                    dy = read_sbits(payload, mut it.br, nbits)?
+                } else {
+                    dx = read_sbits(payload, mut it.br, nbits)?
+                }
+            }
+            return .Some(.StraightEdge { dx, dy })
+        }
+        let cdx: i32 = read_sbits(payload, mut it.br, nbits)?
+        let cdy: i32 = read_sbits(payload, mut it.br, nbits)?
+        let adx: i32 = read_sbits(payload, mut it.br, nbits)?
+        let ady: i32 = read_sbits(payload, mut it.br, nbits)?
+        return .Some(.CurvedEdge { control_dx: cdx, control_dy: cdy, anchor_dx: adx, anchor_dy: ady })
+    }
+
+    let flags: u32 = read_ubits(payload, mut it.br, 5u32)?
+    if flags == 0u32 {
+        it.done = true
+        return .None
+    }
+    let has_move: bool = (flags & 0x01u32) != 0u32
+    let has_fill0: bool = (flags & 0x02u32) != 0u32
+    let has_fill1: bool = (flags & 0x04u32) != 0u32
+    let has_line: bool = (flags & 0x08u32) != 0u32
+    let has_new_styles: bool = (flags & 0x10u32) != 0u32
+
+    let move_x: i32 = 0i32
+    let move_y: i32 = 0i32
+    if has_move {
+        let mbits: u32 = read_ubits(payload, mut it.br, 5u32)?
+        move_x = read_sbits(payload, mut it.br, mbits)?
+        move_y = read_sbits(payload, mut it.br, mbits)?
+    }
+    let fill0: u32 = if has_fill0 { read_ubits(payload, mut it.br, it.num_fill_bits.to_u32())? } else { 0u32 }
+    let fill1: u32 = if has_fill1 { read_ubits(payload, mut it.br, it.num_fill_bits.to_u32())? } else { 0u32 }
+    let line: u32 = if has_line { read_ubits(payload, mut it.br, it.num_line_bits.to_u32())? } else { 0u32 }
+
+    let new_styles: ShapeStyleHeader = ShapeStyleHeader {
+        fill_count: 0u16,
+        fill_span: ByteSpan.empty(),
+        line_count: 0u16,
+        line_span: ByteSpan.empty(),
+        num_fill_bits: 0u8,
+        num_line_bits: 0u8,
+        records_offset: 0u64,
+    }
+    if has_new_styles {
+        align_byte(mut it.br)
+        let ns: ShapeStyleHeader = scan_shape_styles(
+            payload,
+            it.br.pos,
+            it.br.end,
+            it.shape_version,
+            it.swf_version,
+        )?
+        it.num_fill_bits = ns.num_fill_bits
+        it.num_line_bits = ns.num_line_bits
+        it.br = BitReader.new(ns.records_offset, it.br.end)
+        new_styles = ns
+    }
+
+    .Some(.StyleChange {
+        has_move, move_x, move_y,
+        has_fill0, fill0,
+        has_fill1, fill1,
+        has_line, line,
+        has_new_styles, new_styles,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Owned Shape AST (used by High-Level Parser & SwfWriter)
+// ---------------------------------------------------------------------------
+
+pub struct Gradient {
+    pub matrix: Matrix
+    pub spread: GradientSpread
+    pub interpolation: GradientInterpolation
+    pub records: Vec<GradientRecord>
+}
+
+pub enum FillStyle {
+    Color { pub color: Color }
+    LinearGradient { pub gradient: Gradient }
+    RadialGradient { pub gradient: Gradient }
+    FocalGradient { pub gradient: Gradient, pub focal_point: Fixed8 }
+    Bitmap { pub id: u16, pub matrix: Matrix, pub is_smoothed: bool, pub is_repeating: bool }
+}
+
+pub struct LineStyle {
+    pub width: u16
+    pub flags: u16
+    pub miter_limit: Fixed8
+    pub fill: FillStyle
+}
+
+/// Construct a simple solid-color `LineStyle` (valid for `DefineShape 1..4`).
+pub fn LineStyle.solid(width: u16, color: Color) -> LineStyle {
+    LineStyle { width, flags: 0u16, miter_limit: Fixed8.zero(), fill: .Color { color } }
+}
+
+pub struct ShapeStyles {
+    pub fill_styles: Vec<FillStyle>
+    pub line_styles: Vec<LineStyle>
+}
+
+pub struct StyleChange {
+    pub move_to: Option<Point>
+    pub fill_style_0: Option<u32>
+    pub fill_style_1: Option<u32>
+    pub line_style: Option<u32>
+    pub new_styles: Option<ShapeStyles>
+}
+
+pub enum ShapeRecord {
+    StyleChange { pub data: StyleChange }
+    StraightEdge { pub dx: i32, pub dy: i32 }
+    CurvedEdge { pub control_dx: i32, pub control_dy: i32, pub anchor_dx: i32, pub anchor_dy: i32 }
+}
+
+pub struct Shape {
+    pub version: u8
+    pub id: u16
+    pub shape_bounds: Rectangle
+    pub edge_bounds: Rectangle
+    pub flags: u8
+    pub styles: ShapeStyles
+    pub records: Vec<ShapeRecord>
+}
+
+priv fn materialize_fill_style(
+    fv: FillStyleView,
+    payload: [u8],
+    shape_version: u8,
+) -> FillStyle fails { SwfError } {
+    match fv {
+        .Color { color } => .Color { color },
+        .LinearGradient { matrix, spread, interpolation, stop_count, stops_span } => {
+            let recs: Vec<GradientRecord> = Vec.with_capacity(stop_count.to_u64())
+            let sit: GradientStopIter = GradientStopIter.new(stops_span, stop_count, shape_version)
+            loop {
+                let .Some(gr) = sit.next(payload)? else { break }
+                recs.push(gr)
+            }
+            .LinearGradient { gradient: Gradient { matrix, spread, interpolation, records: recs } }
+        }
+        .RadialGradient { matrix, spread, interpolation, stop_count, stops_span } => {
+            let recs: Vec<GradientRecord> = Vec.with_capacity(stop_count.to_u64())
+            let sit: GradientStopIter = GradientStopIter.new(stops_span, stop_count, shape_version)
+            loop {
+                let .Some(gr) = sit.next(payload)? else { break }
+                recs.push(gr)
+            }
+            .RadialGradient { gradient: Gradient { matrix, spread, interpolation, records: recs } }
+        }
+        .FocalGradient { matrix, spread, interpolation, focal_point, stop_count, stops_span } => {
+            let recs: Vec<GradientRecord> = Vec.with_capacity(stop_count.to_u64())
+            let sit: GradientStopIter = GradientStopIter.new(stops_span, stop_count, shape_version)
+            loop {
+                let .Some(gr) = sit.next(payload)? else { break }
+                recs.push(gr)
+            }
+            .FocalGradient { gradient: Gradient { matrix, spread, interpolation, records: recs }, focal_point }
+        }
+        .Bitmap { id, matrix, is_smoothed, is_repeating } => {
+            .Bitmap { id, matrix, is_smoothed, is_repeating }
+        }
+    }
+}
+
+priv fn materialize_styles(
+    st: ShapeStyleHeader,
+    payload: [u8],
+    shape_version: u8,
+    swf_version: u8,
+    limits: SwfLimits,
+) -> ShapeStyles fails { SwfError } {
+    if st.fill_count.to_u64() > limits.max_styles {
+        fail .LimitExceeded { limit: limits.max_styles, actual: st.fill_count.to_u64() }
+    }
+    if st.line_count.to_u64() > limits.max_styles {
+        fail .LimitExceeded { limit: limits.max_styles, actual: st.line_count.to_u64() }
+    }
+    let fills: Vec<FillStyle> = Vec.with_capacity(st.fill_count.to_u64())
+    let fit: FillStyleIter = FillStyleIter.from_styles(st, shape_version, swf_version)
+    loop {
+        let .Some(fv) = fit.next(payload)? else { break }
+        fills.push(materialize_fill_style(fv, payload, shape_version)?)
+    }
+    let lines: Vec<LineStyle> = Vec.with_capacity(st.line_count.to_u64())
+    let lit: LineStyleIter = LineStyleIter.from_styles(st, shape_version, swf_version)
+    loop {
+        let .Some(lv) = lit.next(payload)? else { break }
+        let mf: FillStyle = materialize_fill_style(lv.fill, payload, shape_version)?
+        lines.push(LineStyle { width: lv.width, flags: lv.flags, miter_limit: lv.miter_limit, fill: mf })
+    }
+    ShapeStyles { fill_styles: fills, line_styles: lines }
+}
+
+/// Parse a complete owned `Shape` (`DefineShape 1..4`) enforcing `SwfLimits`.
+pub fn parse_define_shape(
+    payload: [u8],
+    shape_version: u8,
+    swf_version: u8,
+    limits: SwfLimits,
+) -> Shape fails { SwfError } {
+    let hdr: ShapeHeader = parse_shape_header(payload, shape_version, swf_version)?
+    let styles: ShapeStyles = materialize_styles(hdr.styles, payload, shape_version, swf_version, limits)?
+    let records: Vec<ShapeRecord> = Vec.new()
+    let rit: ShapeRecordIter = ShapeRecordIter.from_header(hdr, payload.len(), swf_version)
+    loop {
+        let .Some(rv) = rit.next(payload)? else { break }
+        if records.len() >= limits.max_shape_records {
+            fail .LimitExceeded { limit: limits.max_shape_records, actual: records.len() + 1u64 }
+        }
+        match rv {
+            .StraightEdge { dx, dy } => {
+                records.push(.StraightEdge { dx, dy })
+            }
+            .CurvedEdge { control_dx, control_dy, anchor_dx, anchor_dy } => {
+                records.push(.CurvedEdge { control_dx, control_dy, anchor_dx, anchor_dy })
+            }
+            .StyleChange {
+                has_move, move_x, move_y,
+                has_fill0, fill0,
+                has_fill1, fill1,
+                has_line, line,
+                has_new_styles, new_styles,
+            } => {
+                let mt: Option<Point> = if has_move { .Some(Point { x: move_x, y: move_y }) } else { .None }
+                let f0: Option<u32> = if has_fill0 { .Some(fill0) } else { .None }
+                let f1: Option<u32> = if has_fill1 { .Some(fill1) } else { .None }
+                let ls: Option<u32> = if has_line { .Some(line) } else { .None }
+                let ns: Option<ShapeStyles> = if has_new_styles {
+                    .Some(materialize_styles(new_styles, payload, shape_version, swf_version, limits)?)
+                } else {
+                    .None
+                }
+                records.push(.StyleChange {
+                    data: StyleChange { move_to: mt, fill_style_0: f0, fill_style_1: f1, line_style: ls, new_styles: ns },
+                })
+            }
+        }
+    }
+    Shape {
+        version: hdr.version,
+        id: hdr.id,
+        shape_bounds: hdr.shape_bounds,
+        edge_bounds: hdr.edge_bounds,
+        flags: hdr.flags,
+        styles,
+        records,
+    }
+}
