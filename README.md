@@ -160,6 +160,27 @@ assert doc.header.header.version == 19u8
 - `"ZWS"` (LZMA) decompression is not implemented in `v0.1.0`; `parse_zws_header_info` inspects the header and enforces `SwfLimits`, while `decompress_swf` returns `SwfError.UnsupportedCompression`.
 - ActionScript 1/2 (`avm1`) and ActionScript 3 (`avm2`) bytecode instruction decoders and legacy button/morph/glyph-outline tag bodies (`DefineButton`, `DefineMorphShape`, `DefineFont1..4`, `DefineText`) are deferred to a future release (preserved as raw payloads).
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `swf` 0.5.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`1361580099053318437`), ABBA interleaving, and `5×` liveness gates. Full harness and all 206 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 204-swf-flash Benchmark Workload (Adobe SWF v19 Uncompressed `"FWS"` Bitstream, Vector Shapes, Display List & Sprites)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.334 ms/call | 1.091 ms/call | **Blood 3.26× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1900 KiB | 4456 KiB | -57% |
+| **Native ELF binary** (stripped release) | 188.7 KiB | 414.6 KiB | -54% |
+| **Release build time** (cold) | 2.9s | 8.9s | 3.1× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.456 ms/call | 1.010 ms/call | **Blood 2.21× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 56.7 KiB / **17.8 KiB** | 151.6 KiB / 51.7 KiB | -66% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 33.2 KiB / **12.2 KiB** | 121.6 KiB / 48.9 KiB | -75% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=32 executed=32 passed=32 failed=0 skipped=0 refused=0` (0.92s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 3.26× faster natively** (`0.334 ms` vs `1.091 ms`) and **Blood is 2.21× faster in WASM32** (-75% `Oz` gz), with `0 unsafe`, `caps: []`, -54% native ELF, and -57% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## License
 
 Licensed under the MIT License (`LICENSE`). See `NOTICE.md` for upstream attributions and specifications.
